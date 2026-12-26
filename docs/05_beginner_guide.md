@@ -1,5 +1,13 @@
 # 从零理解 NPU 软件栈：PyTorch + vLLM + Triton 如何为一颗自研芯片工作
 
+> **配套代码仓库**: https://github.com/andyzhenghome/npu-sw-stack
+>
+> ```bash
+> git clone https://github.com/andyzhenghome/npu-sw-stack.git
+> cd npu-sw-stack
+> python3 tests/test_integration.py    # 验证环境
+> ```
+>
 > 这篇文章写给想入门 NPU（神经网络处理器）软件开发的同学。
 > 假设你了解 Python 和一点 C/C++，但对编译器、推理框架、芯片驱动这些概念还是模糊的。
 > 读完你应该能回答：**一颗自研 NPU 跑大模型推理，背后的软件到底是怎么串起来的？**
@@ -459,18 +467,20 @@ Google 用 LiteRT Micro + 手写 RVV C++（适合 TinyML）。我们用 PyTorch 
 
 ## 九、文件导览
 
-| 文件 | 干什么 | 什么时候读 |
-|------|--------|-----------|
-| `runtime/coralnpu_runtime.py` | 共享 Runtime 实现 | 阶段 3 |
-| `examples/06_shared_runtime/pytorch_privateuse1.py` | PyTorch 适配 | 阶段 1 |
-| `examples/06_shared_runtime/triton_backend.py` | Triton 适配 | 阶段 2 |
-| `examples/06_shared_runtime/vllm_platform.py` | vLLM 适配 | 阶段 4 |
-| `examples/01_pytorch_custom_op/custom_add_op.py` | 算子注册入门 | 阶段 0 |
-| `examples/02_triton_kernel/matmul_kernel.py` | Triton Kernel 入门 | 阶段 2 |
-| `examples/03_pcie_backend/pcie_device.py` | PCIe 硬件访问 | 阶段 3 |
-| `examples/05_deepseek_e2e/deepseek_model.py` | DeepSeek 模型 | 阶段 5 |
-| `docs/04_shared_runtime_architecture.md` | 三层共享架构详解 | 随时 |
-| `tests/test_integration.py` | 集成测试 | 每阶段结束 |
+**完整代码**: https://github.com/andyzhenghome/npu-sw-stack
+
+| 文件 | 干什么 | 什么时候读 | 仓库路径 |
+|------|--------|-----------|---------|
+| `runtime/coralnpu_runtime.py` | 共享 Runtime 实现 | 阶段 3 | [runtime/](https://github.com/andyzhenghome/npu-sw-stack/tree/main/runtime) |
+| `examples/06_shared_runtime/pytorch_privateuse1.py` | PyTorch 适配 | 阶段 1 | [examples/06_shared_runtime/](https://github.com/andyzhenghome/npu-sw-stack/tree/main/examples/06_shared_runtime) |
+| `examples/06_shared_runtime/triton_backend.py` | Triton 适配 | 阶段 2 | 同上 |
+| `examples/06_shared_runtime/vllm_platform.py` | vLLM 适配 | 阶段 4 | 同上 |
+| `examples/01_pytorch_custom_op/custom_add_op.py` | 算子注册入门 | 阶段 0 | [examples/01_pytorch_custom_op/](https://github.com/andyzhenghome/npu-sw-stack/tree/main/examples/01_pytorch_custom_op) |
+| `examples/02_triton_kernel/matmul_kernel.py` | Triton Kernel 入门 | 阶段 2 | [examples/02_triton_kernel/](https://github.com/andyzhenghome/npu-sw-stack/tree/main/examples/02_triton_kernel) |
+| `examples/03_pcie_backend/pcie_device.py` | PCIe 硬件访问 | 阶段 3 | [examples/03_pcie_backend/](https://github.com/andyzhenghome/npu-sw-stack/tree/main/examples/03_pcie_backend) |
+| `examples/05_deepseek_e2e/deepseek_model.py` | DeepSeek 模型 | 阶段 5 | [examples/05_deepseek_e2e/](https://github.com/andyzhenghome/npu-sw-stack/tree/main/examples/05_deepseek_e2e) |
+| `docs/04_shared_runtime_architecture.md` | 三层共享架构详解 | 随时 | [docs/](https://github.com/andyzhenghome/npu-sw-stack/tree/main/docs) |
+| `tests/test_integration.py` | 集成测试 | 每阶段结束 | [tests/](https://github.com/andyzhenghome/npu-sw-stack/tree/main/tests) |
 
 ---
 
