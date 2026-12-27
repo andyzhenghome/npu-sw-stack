@@ -1,19 +1,19 @@
 """
-vLLM CoralNPU Worker 适配
+vLLM NPU Worker 适配
 
-将 vLLM 的 Worker 层替换为 CoralNPU 后端。
+将 vLLM 的 Worker 层替换为 NPU 后端。
 """
 
 import torch
 import logging
 from typing import Any, Dict, List, Optional, Tuple
 
-logger = logging.getLogger("CoralNPUWorker")
+logger = logging.getLogger("NPUWorker")
 
 
-class CoralNPUWorker:
+class NPUWorker:
     """
-    CoralNPU vLLM Worker。
+    NPU vLLM Worker。
 
     vLLM 架构:
     ┌──────────┐    ┌────────────┐    ┌──────────────┐    ┌──────────┐
@@ -22,7 +22,7 @@ class CoralNPUWorker:
     └──────────┘    └────────────┘    └──────────────┘    └──────────┘
                                                               │
                                                     ┌─────────┴─────────┐
-                                                    │ CoralNPU Worker   │
+                                                    │ NPU Worker   │
                                                     │ (本类)            │
                                                     └───────────────────┘
 
@@ -46,7 +46,7 @@ class CoralNPUWorker:
         self.model = None
         self.model_dtype = model_config.dtype
 
-        logger.info("CoralNPUWorker initialized")
+        logger.info("NPUWorker initialized")
 
     def load_model(self, model_path: str):
         """
@@ -61,7 +61,7 @@ class CoralNPUWorker:
 
         # 加载模型
         self.model = DeepSeekModel.from_pretrained(model_path)
-        self.model = self.model.to("coralnpu")  # dispatch 到 NPU
+        self.model = self.model.to("npu")  # dispatch 到 NPU
 
         logger.info(f"Model loaded from {model_path}")
 
@@ -103,7 +103,7 @@ class CoralNPUWorker:
         return self.execute_model(kwargs)
 
     def get_device_name(self) -> str:
-        return "coralnpu"
+        return "npu"
 
     def get_device_total_memory(self) -> int:
         """返回 NPU 可用内存 (bytes)"""
@@ -128,4 +128,4 @@ class CoralNPUWorker:
 
     def shutdown(self):
         """清理资源"""
-        logger.info("CoralNPUWorker shutdown")
+        logger.info("NPUWorker shutdown")

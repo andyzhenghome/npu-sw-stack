@@ -1,7 +1,7 @@
 """
-CoralNPU Triton Backend 适配器
+NPU Triton Backend 适配器
 
-本模块实现 Triton 的可插拔后端接口，将 Triton IR 翻译为 CoralNPU RISC-V 指令。
+本模块实现 Triton 的可插拔后端接口，将 Triton IR 翻译为 NPU RISC-V 指令。
 """
 
 import triton
@@ -9,12 +9,12 @@ import triton.language as tl
 from typing import Any, Dict, List, Optional
 import logging
 
-logger = logging.getLogger("CoralNPUTritonBackend")
+logger = logging.getLogger("NPUTritonBackend")
 
 
-class CoralNPUTritonBackend:
+class NPUTritonBackend:
     """
-    CoralNPU Triton 后端。
+    NPU Triton 后端。
 
     实现 Triton 的 Backend 接口，负责:
     1. 算子支持检查 (supports)
@@ -26,11 +26,11 @@ class CoralNPUTritonBackend:
     def __init__(self):
         self.arch = "rv32imf_zve32x_zvt"
         self.abi = "lp64"
-        self.target = "coralnpu"
-        logger.info(f"CoralNPU Triton Backend initialized: arch={self.arch}")
+        self.target = "npu"
+        logger.info(f"NPU Triton Backend initialized: arch={self.arch}")
 
     def hash(self) -> str:
-        return "coralnpu-v1"
+        return "npu-v1"
 
     def supports(self, op: str, *args, **kwargs) -> bool:
         supported_ops = {
@@ -45,7 +45,7 @@ class CoralNPUTritonBackend:
 
     def make_ir(self, kernel, options):
         logger.info(f"make_ir for kernel: {kernel}")
-        return CoralNPUIR(kernel)
+        return NPUIR(kernel)
 
     def codegen(self, ir, kernel_name="kernel"):
         logger.info(f"codegen: {kernel_name}")
@@ -144,7 +144,7 @@ class CoralNPUTritonBackend:
             subprocess.run(
                 [
                     "riscv32-unknown-elf-ld",
-                    "-T", "coralnpu_tcm.ld",
+                    "-T", "npu_tcm.ld",
                     "-o", elf_path, obj_path,
                 ],
                 check=True,
@@ -153,7 +153,7 @@ class CoralNPUTritonBackend:
                 return f.read()
 
 
-class CoralNPUIR:
+class NPUIR:
     def __init__(self, kernel):
         self.kernel = kernel
         self.instructions = []
@@ -176,20 +176,20 @@ class IRInstruction:
         return f"IRInstruction(op={self.op}, dst={self.dst}, src1={self.src1}, src2={self.src2})"
 
 
-def register_coralnpu_backend():
-    backend = CoralNPUTritonBackend()
+def register_npu_backend():
+    backend = NPUTritonBackend()
     try:
-        triton.register_backend("coralnpu", backend)
-        logger.info("CoralNPU backend registered with Triton")
+        triton.register_backend("npu", backend)
+        logger.info("NPU backend registered with Triton")
     except AttributeError:
         logger.warning("Triton.register_backend not available")
         import os
-        os.environ["TRITON_DEFAULT_BACKEND"] = "coralnpu"
+        os.environ["TRITON_DEFAULT_BACKEND"] = "npu"
 
 
 INSTRUCTION_MAPPING = """
 +------------------------------------------------------------------------------------------+
-|  Triton IR              |  CoralNPU RISC-V Instruction    |  说明                         |
+|  Triton IR              |  NPU RISC-V Instruction    |  说明                         |
 +------------------------------------------------------------------------------------------+
 |  tl.load(ptr)           |  vle32.v vD, (addr)            |  向量 load                    |
 |  tl.store(val, ptr)     |  vse32.v vS, (addr)           |  向量 store                   |

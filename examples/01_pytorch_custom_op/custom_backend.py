@@ -1,7 +1,7 @@
 """
-CoralNPU 仿真运行时 (Simulation Runtime)
+NPU 仿真运行时 (Simulation Runtime)
 
-在仿真模式下替代 PCIe Runtime，使用 CoralNPU Verilator 仿真器。
+在仿真模式下替代 PCIe Runtime，使用 NPU Verilator 仿真器。
 在硬件模式下，使用 PCIe Runtime 连接真实 NPU SoC。
 """
 
@@ -9,21 +9,21 @@ import numpy as np
 from typing import Optional
 
 
-class CoralNPUSimRuntime:
+class NPUSimRuntime:
     """
-    CoralNPU 仿真运行时。
+    NPU 仿真运行时。
 
-    通过 coralnpu_v2_sim_pybind 与 Verilator 仿真器交互。
+    通过 npu_v2_sim_pybind 与 Verilator 仿真器交互。
     仿真模式下，数据搬运通过仿真器内存直接访问完成。
     """
 
     def __init__(self):
         # 仿真器初始化 (实际使用时通过 pybind 加载)
-        # self.sim = coralnpu_v2_sim.CoralNPUV2Simulator()
+        # self.sim = npu_v2_sim.NPUV2Simulator()
         self.initialized = False
         self._memory_regions = {}
 
-        print("[CoralNPUSimRuntime] Initialized (simulation mode)")
+        print("[NPUSimRuntime] Initialized (simulation mode)")
 
     def _ensure_init(self):
         if not self.initialized:
@@ -31,15 +31,15 @@ class CoralNPUSimRuntime:
             self.initialized = True
 
     def _init_simulator(self):
-        """初始化 CoralNPU 仿真器"""
+        """初始化 NPU 仿真器"""
         try:
-            import coralnpu_v2_sim_pybind
-            from coralnpu_sim_utils import CoralNPUV2Simulator
+            import npu_v2_sim_pybind
+            from npu_sim_utils import NPUV2Simulator
 
-            self.sim = CoralNPUV2Simulator()
-            print("[CoralNPUSimRuntime] Simulator loaded via pybind")
+            self.sim = NPUV2Simulator()
+            print("[NPUSimRuntime] Simulator loaded via pybind")
         except ImportError:
-            print("[CoralNPUSimRuntime] WARNING: pybind not available, using mock mode")
+            print("[NPUSimRuntime] WARNING: pybind not available, using mock mode")
             self.sim = None
 
     def copy_to_npu(self, tensor: np.ndarray) -> int:
@@ -222,9 +222,9 @@ class CoralNPUSimRuntime:
         return 0x10000 + 0x3000  # 固定结果地址
 
 
-class CoralNPUHWRuntime:
+class NPUHWRuntime:
     """
-    CoralNPU 硬件运行时 (PCIe)。
+    NPU 硬件运行时 (PCIe)。
 
     通过 PCIe BAR 与真实 NPU SoC 通信。
     """
@@ -233,7 +233,7 @@ class CoralNPUHWRuntime:
         from pcie_device import PCIeDevice
         self.pcie = PCIeDevice(bdf)
         self._init_npu()
-        print(f"[CoralNPUHWRuntime] Connected to NPU at {bdf}")
+        print(f"[NPUHWRuntime] Connected to NPU at {bdf}")
 
     def _init_npu(self):
         """初始化 NPU 硬件"""

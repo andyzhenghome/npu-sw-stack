@@ -1,7 +1,7 @@
 # NPU Software Stack 学习环境
 
 基于 **PyTorch (privateuse1) + vLLM (platform plugin) + Triton (hardware backend)** 三层框架,
-共享一套 CoralNPU Runtime, 为自研 NPU 构建软件栈的完整学习项目。
+共享一套 NPU Runtime, 为自研 NPU 构建软件栈的完整学习项目。
 
 **架构**: Command Processor 模式 (类似 AMD) — Host 提交命令包到 SoC LPDDR,
 SoC 的 RISC-V 取包做前置处理, CP dispatch 到 NPU/DMA/MCU。
@@ -11,7 +11,7 @@ SoC 的 RISC-V 取包做前置处理, CP dispatch 到 NPU/DMA/MCU。
 ```
 ┌─────────────────────────────────────────────────────────────────────┐
 │  PyTorch ── privateuse1 ──┐                                        │
-│                            ├──→ CoralNPU Runtime (单例)             │
+│                            ├──→ NPU Runtime (单例)             │
 │  vLLM   ── platform plugin┤     ┌──────────────────────────────┐   │
 │                            │     │ 1. 构建命令包 (CommandPacket)│   │
 │  Triton ── hardware backend┘     │ 2. DMA → SoC LPDDR         │   │
@@ -41,7 +41,7 @@ SoC 的 RISC-V 取包做前置处理, CP dispatch 到 NPU/DMA/MCU。
 ```
 npu-sw-stack/
 ├── runtime/
-│   └── coralnpu_runtime.py       # 共享 Runtime (唯一实现)
+│   └── npu_runtime.py       # 共享 Runtime (唯一实现)
 ├── docs/
 │   ├── 01_architecture.md         # 整体架构
 │   ├── 02_development_flow.md     # 开发流程
@@ -69,8 +69,8 @@ npu-sw-stack/
 | 框架 | 插件机制 | 注册 API | 设备字符串 |
 |------|---------|---------|-----------|
 | **PyTorch** | privateuse1 | `torch._C._register_private_use1_backend()` | `privateuseone` |
-| **vLLM** | platform plugin | `vllm.platforms.current_platform = ...` | `coralnpu` |
-| **Triton** | hardware backend | `triton.backends.register()` | `coralnpu` |
+| **vLLM** | platform plugin | `vllm.platforms.current_platform = ...` | `npu` |
+| **Triton** | hardware backend | `triton.backends.register()` | `npu` |
 
 ## 快速开始
 

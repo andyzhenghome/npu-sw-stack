@@ -1,7 +1,7 @@
 """
-vLLM CoralNPU ModelRunner 适配
+vLLM NPU ModelRunner 适配
 
-将 vLLM 的 ModelRunner 替换为 CoralNPU 后端,
+将 vLLM 的 ModelRunner 替换为 NPU 后端,
 管理 prefill/decode 阶段的前向传播。
 """
 
@@ -9,12 +9,12 @@ import torch
 import logging
 from typing import Any, Dict, List, Optional, Tuple
 
-logger = logging.getLogger("CoralNPUModelRunner")
+logger = logging.getLogger("NPUModelRunner")
 
 
-class CoralNPUModelRunner:
+class NPUModelRunner:
     """
-    CoralNPU vLLM ModelRunner。
+    NPU vLLM ModelRunner。
 
     vLLM 推理流程:
     ┌──────────────────────────────────────────────────────────────────┐
@@ -55,7 +55,7 @@ class CoralNPUModelRunner:
         # PagedAttention metadata
         self.attn_metadata = None
 
-        logger.info("CoralNPUModelRunner initialized")
+        logger.info("NPUModelRunner initialized")
 
     def execute_model(
         self,

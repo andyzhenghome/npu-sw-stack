@@ -9,12 +9,12 @@ vLLM 的平台插件机制:
 注册流程:
 ┌──────────────────────────────────────────────────────────────┐
 │  1. 继承 vllm.platforms.Platform (或实现接口)                │
-│  2. 注册: vllm.platforms.current_platform = CoralNPUPlatform │
+│  2. 注册: vllm.platforms.current_platform = NPUPlatform │
 │     或通过 entry_points / VLLM_PLATFORM 环境变量             │
 │                                                              │
 │  3. vLLM Engine 启动时:                                       │
 │     - 查询平台 → 获取设备信息                                │
-│     - 创建 Worker → CoralNPUWorker                           │
+│     - 创建 Worker → NPUWorker                           │
 │     - Worker 调用共享 Runtime                                │
 └──────────────────────────────────────────────────────────────┘
 """
@@ -24,44 +24,44 @@ from typing import List, Optional
 
 logger = logging.getLogger("VLLMPlatformPlugin")
 
-from coralnpu_runtime import CoralNPURuntime
+from npu_runtime import NPURuntime
 
 
-class CoralNPUPlatform:
+class NPUPlatform:
     """
-    CoralNPU 平台插件。
+    NPU 平台插件。
 
     vLLM 通过平台获取设备信息, 然后创建 Worker。
     Worker 内部使用共享 Runtime。
     """
 
     def __init__(self, mode: str = "sim"):
-        self.runtime = CoralNPURuntime.instance(mode)
-        self._device_name = "coralnpu"
+        self.runtime = NPURuntime.instance(mode)
+        self._device_name = "npu"
 
     # ---- vLLM Platform 接口 ----
 
     @classmethod
     def get_device_name(cls) -> str:
         """vLLM 查询设备名"""
-        return "coralnpu"
+        return "npu"
 
     @classmethod
     def get_device_total_memory(cls, device_id: int = 0) -> int:
         """vLLM 查询设备总内存 (用于 KV Cache 分配)"""
-        runtime = CoralNPURuntime.instance()
+        runtime = NPURuntime.instance()
         return runtime.get_total_memory()
 
     @classmethod
     def get_device_free_memory(cls, device_id: int = 0) -> int:
         """vLLM 查询设备空闲内存"""
-        runtime = CoralNPURuntime.instance()
+        runtime = NPURuntime.instance()
         return runtime.get_free_memory()
 
     @classmethod
     def get_device_capability(cls, device_id: int = 0):
         """设备能力 (类似 CUDA capability)"""
-        return (1, 0)  # CoralNPU v1
+        return (1, 0)  # NPU v1
 
     @classmethod
     def get_supported_archs(cls) -> List[str]:
@@ -87,9 +87,9 @@ class CoralNPUPlatform:
     # ---- Worker 工厂 ----
 
     def create_worker(self, model_config, cache_config, **kwargs):
-        """创建 CoralNPU Worker"""
-        from coralnpu_worker import CoralNPUWorker
-        return CoralNPUWorker(
+        """创建 NPU Worker"""
+        from npu_worker import NPUWorker
+        return NPUWorker(
             model_config=model_config,
             cache_config=cache_config,
             runtime=self.runtime,
@@ -103,13 +103,13 @@ class CoralNPUPlatform:
 
 def register_vllm_platform(mode: str = "sim"):
     """
-    注册 CoralNPU 平台到 vLLM。
+    注册 NPU 平台到 vLLM。
 
     方式 1: 直接替换 current_platform (开发/测试)
     方式 2: entry_points 注册 (生产)
     方式 3: VLLM_PLATFORM 环境变量
     """
-    platform = CoralNPUPlatform(mode)
+    platform = NPUPlatform(mode)
 
     # 方式 1: 直接替换 (最简单)
     try:
@@ -121,26 +121,26 @@ def register_vllm_platform(mode: str = "sim"):
 
     # 方式 2: 环境变量 (生产推荐)
     import os
-    os.environ["VLLM_PLATFORM"] = "coralnpu"
+    os.environ["VLLM_PLATFORM"] = "npu"
 
     return platform
 
 
 # ============================================================================
-# CoralNPU Worker (使用共享 Runtime)
+# NPU Worker (使用共享 Runtime)
 # ============================================================================
 
-class CoralNPUWorker:
+class NPUWorker:
     """vLLM Worker, 使用共享 Runtime"""
 
-    def __init__(self, model_config, cache_config, runtime: CoralNPURuntime,
+    def __init__(self, model_config, cache_config, runtime: NPURuntime,
                  **kwargs):
         self.runtime = runtime
         self.model_config = model_config
         self.cache_config = cache_config
         self.model = None
 
-        logger.info("CoralNPUWorker initialized")
+        logger.info("NPUWorker initialized")
 
     def load_model(self, model_path: str):
         """加载模型权重到 NPU DDR"""
@@ -165,7 +165,7 @@ class CoralNPUWorker:
         return self.runtime.get_device_name()
 
     def shutdown(self):
-        logger.info("CoralNPUWorker shutdown")
+        logger.info("NPUWorker shutdown")
 
 
 # 延迟导入 torch
@@ -185,9 +185,9 @@ def demo():
     print("=" * 60)
 
     platform = register_vllm_platform(mode="sim")
-    print(f"  Device: {CoralNPUPlatform.get_device_name()}")
-    print(f"  Total memory: {CoralNPUPlatform.get_device_total_memory() / 1024 / 1024:.1f} MB")
-    print(f"  Archs: {CoralNPUPlatform.get_supported_archs()}")
+    print(f"  Device: {NPUPlatform.get_device_name()}")
+    print(f"  Total memory: {NPUPlatform.get_device_total_memory() / 1024 / 1024:.1f} MB")
+    print(f"  Archs: {NPUPlatform.get_supported_archs()}")
 
     # 创建 Worker
     class MockConfig:

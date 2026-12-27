@@ -1,6 +1,6 @@
 # NPU 软件栈架构详解
 
-本文档详细描述基于 PyTorch + Triton + vLLM 为 CoralNPU 构建软件栈的完整架构。
+本文档详细描述基于 PyTorch + Triton + vLLM 为 NPU 构建软件栈的完整架构。
 
 ---
 
@@ -30,14 +30,14 @@
 │  │ (Kernel) │  │             │  │ (适配器)     │  │ Code    │ │
 │  └──────────┘  └──────────────┘  └──────────────┘  └──────────┘ │
 ├──────────────────────────────────────────────────────────────────┤
-│  CoralNPU Runtime (自研)                                          │
+│  NPU Runtime (自研)                                          │
 │  ┌──────────┐  ┌──────────────┐  ┌──────────────┐  ┌──────────┐ │
 │  │ PCIe     │→│ Memory      │→│ Command     │→│ NPU      │ │
 │  │ Driver   │  │ Manager     │  │ Queue       │  │ Device   │ │
 │  │ (mmap)   │  │ (DMA)       │  │ (Launch)    │  │ (执行)   │ │
 │  └──────────┘  └──────────────┘  └──────────────┘  └──────────┘ │
 ├──────────────────────────────────────────────────────────────────┤
-│  CoralNPU 硬件 (PCIe SoC)                                       │
+│  NPU 硬件 (PCIe SoC)                                       │
 │  ┌────────────────────────────────────────────────────────────┐ │
 │  │  PCIe Endpoint                                             │ │
 │  │  ┌─────────┐  ┌─────────┐  ┌─────────┐  ┌──────────────┐  │ │
@@ -94,7 +94,7 @@
 
 4. 每个算子在 NPU 上的执行流程:
    PyTorch Op → torch.compile → Triton Kernel → Triton Backend
-   → RISC-V RVV 指令序列 → PCIe DMA → CoralNPU 执行
+   → RISC-V RVV 指令序列 → PCIe DMA → NPU 执行
    → DMA 回传结果 → Host 内存 → PyTorch Tensor
 ```
 
@@ -141,16 +141,16 @@ Host (x86)                              NPU SoC (PCIe Device)
 - `torch.ops`: 算子命名空间，自定义算子注册在这里
 - `torch.Tensor`: 数据载体，device 属性标记在哪个设备上
 
-**CoralNPU 集成点**:
+**NPU 集成点**:
 ```python
 # 注册自定义算子
-torch.library.define("coralnpu::matmul", "Tensor(Tensor, Tensor) -> Tensor")
+torch.library.define("npu::matmul", "Tensor(Tensor, Tensor) -> Tensor")
 
 # 注册算子实现 (fallback 到 CPU)
-torch.library.impl("coralnpu::matmul", "CPU", lambda A, B: ...)
+torch.library.impl("npu::matmul", "CPU", lambda A, B: ...)
 
 # 注册 NPU 算子实现 (dispatch 到你的后端)
-torch.library.impl("coralnpu::matmul", "coralnpu", lambda A, B: ...)
+torch.library.impl("npu::matmul", "npu", lambda A, B: ...)
 ```
 
 ### 3.2 Triton 层
@@ -168,17 +168,17 @@ Triton IR (中间表示)
 Triton Backend (可插拔)
     ├── CUDA Backend (默认)
     ├── CPU Backend
-    └── CoralNPU Backend (自研)
+    └── NPU Backend (自研)
         ↓
     RISC-V RVV 指令序列
         ↓
-    CoralNPU 可执行二进制
+    NPU 可执行二进制
 ```
 
 **Triton Backend 接口**:
 ```python
 # Triton 后端需要实现以下接口:
-class CoralNPUTritonBackend(TritonBackend):
+class NPUTritonBackend(TritonBackend):
     def hash(self) -> str: ...           # 后端标识
     def supports(self, op, ...) -> bool: ...  # 算子支持检查
     def make_ir(self, ...): ...           # IR 生成
@@ -214,11 +214,11 @@ class CoralNPUTritonBackend(TritonBackend):
 - `Worker`: 执行单元, 管理 GPU/NPU 资源
 - `PagedAttention`: KV Cache 分页管理
 
-**CoralNPU 集成点**:
+**NPU 集成点**:
 ```python
-class CoralNPUWorker(vllm.Worker):
+class NPUWorker(vllm.Worker):
     def __init__(self, ...):
-        self.npu = CoralNPUDevice(...)  # 初始化 NPU
+        self.npu = NPUDevice(...)  # 初始化 NPU
 
     def execute_model(self, model_input):
         # model_input 包含 input_ids, positions, intermediate_tensors
@@ -229,7 +229,7 @@ class CoralNPUWorker(vllm.Worker):
 
 ---
 
-## 4. CoralNPU 硬件抽象
+## 4. NPU 硬件抽象
 
 ### 4.1 指令集支持
 
@@ -283,12 +283,12 @@ class CoralNPUWorker(vllm.Worker):
 ```
 阶段1: 基础环境搭建
 ├── 安装 PyTorch, Triton, vLLM
-├── 验证 CoralNPU 仿真器可运行
+├── 验证 NPU 仿真器可运行
 └── 建立 PCIe 设备抽象层
 
 阶段2: 算子开发
 ├── 编写 Triton Kernel (GEMM, Attention)
-├── 实现 Triton CoralNPU Backend
+├── 实现 Triton NPU Backend
 │   ├── Triton IR → RISC-V RVV 指令翻译
 │   └── 矩阵运算 → VME zvt.macc 指令
 ├── 通过 PyTorch torch.library 注册算子
@@ -301,7 +301,7 @@ class CoralNPUWorker(vllm.Worker):
 └── 内存管理 (权重驻留, 激活搬运)
 
 阶段4: vLLM 集成
-├── 实现 CoralNPUWorker
+├── 实现 NPUWorker
 ├── 适配 ModelRunner
 ├── 集成 PagedAttention
 └── 端到端推理测试
@@ -315,28 +315,28 @@ class CoralNPUWorker(vllm.Worker):
 
 ---
 
-## 6. 与现有 CoralNPU 代码的关系
+## 6. 与现有 NPU 代码的关系
 
 ```
-CoralNPU 仓库 (硬件/仿真)          NPU 软件栈 (本仓库)
+NPU 仓库 (硬件/仿真)          NPU 软件栈 (本仓库)
 ├── hw_sim/                        ├── examples/
-│   └── coralnpu_v2_sim_pybind     │   ├── 01_pytorch_custom_op/
+│   └── npu_v2_sim_pybind     │   ├── 01_pytorch_custom_op/
 │       (Python 仿真器绑定)        │   │   └── custom_backend.py → 调用仿真器
 │                                  │   ├── 02_triton_kernel/
-│                                  │   │   └── coralnpu_backend.py → 生成 RISC-V 代码
+│                                  │   │   └── npu_backend.py → 生成 RISC-V 代码
 │                                  │   ├── 03_pcie_backend/
 │                                  │   │   └── pcie_device.py → 硬件 PCIe (仿真时映射到仿真器)
 │                                  │   └── 04_vllm_integration/
-│                                  │       └── coralnpu_worker.py → vLLM Worker
+│                                  │       └── npu_worker.py → vLLM Worker
 ├── sw/
-│   ├── coralnpu_sim/             │
-│   │   └── coralnpu_v2_sim_utils.py ← 仿真时替代 PCIe
+│   ├── npu_sim/             │
+│   │   └── npu_v2_sim_utils.py ← 仿真时替代 PCIe
 │   └── opt/
 │       └── litert-micro/          ← 参考: LiteRT-Micro 算子实现
 └── toolchain/                     ← RISC-V 交叉编译工具链
-    └── coralnpu_v2_toolchain      ← 编译 NPU 程序
+    └── npu_v2_toolchain      ← 编译 NPU 程序
 ```
 
 **仿真模式 vs 硬件模式**:
-- 仿真模式: PCIe 设备抽象层使用 `coralnpu_v2_sim_pybind` 替代
+- 仿真模式: PCIe 设备抽象层使用 `npu_v2_sim_pybind` 替代
 - 硬件模式: PCIe 设备抽象层使用 `/dev/mem` 或 UIO 驱动映射真实 BAR

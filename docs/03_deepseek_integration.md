@@ -1,6 +1,6 @@
 # DeepSeek 模型集成指南
 
-本文档描述如何将 DeepSeek 模型适配到 CoralNPU 软件栈上。
+本文档描述如何将 DeepSeek 模型适配到 NPU 软件栈上。
 
 ---
 
@@ -42,12 +42,12 @@ DeepSeek-V2/V3:
 
 ### 1.2 DeepSeek 特殊之处
 
-| 特性 | DeepSeek-V2 | DeepSeek-V3 | CoralNPU 适配 |
+| 特性 | DeepSeek-V2 | DeepSeek-V3 | NPU 适配 |
 |------|-------------|-------------|---------------|
 | MLA (Multi-head Latent Attention) | ✓ | ✓ | QKV 低秩投影, 减少 KV Cache |
 | DeepSeek MoE | 160 experts, top-6 | 256 experts, top-8 | 动态路由, 按需搬运 expert 权重 |
 | MTP (Multi-Token Prediction) | ✗ | ✓ | 一次生成多 token |
-| 量化 | FP8 | FP8 | CoralNPU VME 支持 INT8/FP32/BF16 |
+| 量化 | FP8 | FP8 | NPU VME 支持 INT8/FP32/BF16 |
 
 ---
 
@@ -55,7 +55,7 @@ DeepSeek-V2/V3:
 
 ### 2.1 核心算子 → NPU 指令
 
-| 算子 | PyTorch | Triton Kernel | CoralNPU 指令 | VME/Vector |
+| 算子 | PyTorch | Triton Kernel | NPU 指令 | VME/Vector |
 |------|---------|---------------|--------------|------------|
 | GEMM (QKV) | `torch.matmul` | `matmul_kernel` | `zvt.macc` | VME Matrix |
 | GEMM (Attn) | `torch.matmul` | `flash_attn_kernel` | `zvt.macc` | VME Matrix |
@@ -78,7 +78,7 @@ MLA (DeepSeek):
   K = W_UK @ KV_compressed           → 上投影 (GEMM)
   V = W_UV @ KV_compressed           → 上投影 (GEMM)
 
-CoralNPU 适配:
+NPU 适配:
   1. KV Cache 存储压缩后的 latent (小)
   2. 推理时通过 GEMM 上投影还原 K, V
   3. 节省 DTCM/DDR 带宽
@@ -144,7 +144,7 @@ MoE 权重 (DeepSeek-V2, 160 experts):
 | 中间结果 | ~5 MB | NPU DTCM |
 | **NPU 总需求** | **~265 MB** | DDR + DTCM |
 
-### 4.2 CoralNPU 内存配置建议
+### 4.2 NPU 内存配置建议
 
 | 配置 | ITCM | DTCM | DDR | 适用场景 |
 |------|------|------|-----|---------|

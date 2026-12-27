@@ -34,15 +34,15 @@ def skip(name, msg=""):
 def test_shared_runtime_singleton():
     """验证三层获取同一个 Runtime 实例"""
     print("\nTest: Shared Runtime Singleton")
-    from coralnpu_runtime import CoralNPURuntime
+    from npu_runtime import NPURuntime
 
-    rt1 = CoralNPURuntime.instance("sim")
-    rt2 = CoralNPURuntime.instance("sim")
-    rt3 = CoralNPURuntime.instance("sim")
+    rt1 = NPURuntime.instance("sim")
+    rt2 = NPURuntime.instance("sim")
+    rt3 = NPURuntime.instance("sim")
 
     report("same instance", rt1 is rt2 is rt3,
            f"ids: {id(rt1)} {id(rt2)} {id(rt3)}")
-    report("device name", rt1.get_device_name() == "coralnpu")
+    report("device name", rt1.get_device_name() == "npu")
     report("total memory > 0", rt1.get_total_memory() > 0)
 
 
@@ -59,9 +59,9 @@ def test_runtime_memory():
         skip("numpy not installed", "pip install numpy")
         return
 
-    from coralnpu_runtime import CoralNPURuntime
+    from npu_runtime import NPURuntime
 
-    rt = CoralNPURuntime.instance("sim")
+    rt = NPURuntime.instance("sim")
 
     # DTCM 分配
     data = np.ones(256, dtype=np.float32)
@@ -99,7 +99,7 @@ def test_pytorch_privateuse1():
         report("backend registered", True)
 
         # 检查算子注册
-        ops = torch.library.list_names("coralnpu")
+        ops = torch.library.list_names("npu")
         report("ops registered", "matmul" in ops, f"ops={ops}")
     except Exception as e:
         report("backend registered", False, str(e))
@@ -112,11 +112,11 @@ def test_pytorch_privateuse1():
 def test_vllm_platform():
     """测试 vLLM platform plugin"""
     print("\nTest: vLLM Platform Plugin")
-    from vllm_platform import CoralNPUPlatform
+    from vllm_platform import NPUPlatform
 
-    report("device name", CoralNPUPlatform.get_device_name() == "coralnpu")
-    report("total memory", CoralNPUPlatform.get_device_total_memory() > 0)
-    report("archs", len(CoralNPUPlatform.get_supported_archs()) > 0)
+    report("device name", NPUPlatform.get_device_name() == "npu")
+    report("total memory", NPUPlatform.get_device_total_memory() > 0)
+    report("archs", len(NPUPlatform.get_supported_archs()) > 0)
 
 
 # ============================================================================
@@ -126,17 +126,17 @@ def test_vllm_platform():
 def test_triton_backend():
     """测试 Triton hardware backend"""
     print("\nTest: Triton Hardware Backend")
-    from triton_backend import CoralNPUTritonBackend
+    from triton_backend import NPUTritonBackend
 
-    backend = CoralNPUTritonBackend()
-    report("hash", backend.hash() == "coralnpu-v1")
+    backend = NPUTritonBackend()
+    report("hash", backend.hash() == "npu-v1")
     report("supports matmul/dot", backend.supports("dot"))
     report("supports load", backend.supports("load"))
     report("supports exp (should be False)", not backend.supports("exp"))
 
     # IR → 汇编
-    from triton_backend import CoralNPUIR
-    ir = CoralNPUIR(None)
+    from triton_backend import NPUIR
+    ir = NPUIR(None)
     ir.add("load", dst=0, addr_reg="a_ptr")
     ir.add("dot", dst=0, src1=0, src2=1)
     ir.add("store", src1=0, addr_reg="c_ptr")
@@ -154,19 +154,19 @@ def test_triton_backend():
 def test_three_layers_shared():
     """验证三层都使用同一个 Runtime"""
     print("\nTest: Three Layers Share One Runtime")
-    from coralnpu_runtime import CoralNPURuntime
+    from npu_runtime import NPURuntime
 
     # PyTorch 层获取
-    rt_pytorch = CoralNPURuntime.instance("sim")
+    rt_pytorch = NPURuntime.instance("sim")
 
     # vLLM 层获取
-    from vllm_platform import CoralNPUPlatform
-    platform = CoralNPUPlatform("sim")
+    from vllm_platform import NPUPlatform
+    platform = NPUPlatform("sim")
     rt_vllm = platform.runtime
 
     # Triton 层获取
-    from triton_backend import CoralNPUTritonBackend
-    backend = CoralNPUTritonBackend()
+    from triton_backend import NPUTritonBackend
+    backend = NPUTritonBackend()
     rt_triton = backend.runtime
 
     report("all same instance",
@@ -181,7 +181,7 @@ def test_three_layers_shared():
 def test_file_structure():
     print("\nTest: File Structure")
     expected = [
-        "runtime/coralnpu_runtime.py",
+        "runtime/npu_runtime.py",
         "docs/04_shared_runtime_architecture.md",
         "examples/06_shared_runtime/pytorch_privateuse1.py",
         "examples/06_shared_runtime/vllm_platform.py",

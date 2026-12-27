@@ -18,7 +18,7 @@
 │        └───────────────┼───────────────┘                             │
 │                        ▼                                            │
 │  ┌──────────────────────────────────────────────────────────────┐   │
-│  │ CoralNPURuntime (NVIDIA-style)                                │   │
+│  │ NPURuntime (NVIDIA-style)                                │   │
 │  │  1. 构建 push buffer (线性命令流)                             │   │
 │  │  2. DMA → LPDDR push buffer                                  │   │
 │  │  3. 写 doorbell → 推进 put pointer                           │   │
@@ -149,7 +149,7 @@ Host 直接跑软件栈,通过 PCIe DMA 访问 SoC LPDDR。
 qemu-system-riscv64 \
     -M virt \
     -kernel soc_kernel \          # 含 RISC-V + CP + 引擎固件
-    -device ivshmem,shm=coralnpu,size=0x10000000 \  # 256MB = LPDDR
+    -device ivshmem,shm=npu,size=0x10000000 \  # 256MB = LPDDR
     -nographic
 ```
 
@@ -158,7 +158,7 @@ qemu-system-riscv64 \
 ## 七、Runtime 接口 (NVIDIA 风格)
 
 ```python
-runtime = CoralNPURuntime.instance(mode="qemu")
+runtime = NPURuntime.instance(mode="qemu")
 
 # GEMM: push buffer 命令 → RISC-V → CP → Compute Engine → semaphore
 C = runtime.gemm(A, B)

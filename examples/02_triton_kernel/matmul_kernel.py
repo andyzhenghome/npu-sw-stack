@@ -1,12 +1,12 @@
 """
 Triton Kernel 开发示例: GEMM (矩阵乘法)
 
-本示例演示如何用 Triton DSL 编写 GEMM 内核，以及如何适配到 CoralNPU 后端。
+本示例演示如何用 Triton DSL 编写 GEMM 内核，以及如何适配到 NPU 后端。
 
 学习目标:
 1. 理解 Triton Kernel 的编程模型 (block, program_id, tl.load/store)
 2. 理解 Triton 如何将高层 DSL 编译为硬件指令
-3. 理解如何为 CoralNPU 实现 Triton Backend
+3. 理解如何为 NPU 实现 Triton Backend
 """
 
 import torch
@@ -50,7 +50,7 @@ def matmul_kernel(
     - 用 tl.dot 执行矩阵乘加
     - 用 tl.store 存储结果
 
-    在 CoralNPU 上的映射:
+    在 NPU 上的映射:
     - tl.load  → vle32.v (向量 load)
     - tl.dot   → zvt.macc (VME 矩阵乘加)
     - tl.store → vse32.v (向量 store)
@@ -125,7 +125,7 @@ def matmul_triton(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     # 输出 tensor
     c = torch.empty((M, N), dtype=torch.float16, device=a.device)
 
-    # Block size 选择 (CoralNPU VME 友好: 128×128×32)
+    # Block size 选择 (NPU VME 友好: 128×128×32)
     BLOCK_M = 128
     BLOCK_N = 128
     BLOCK_K = 32
@@ -154,19 +154,19 @@ def matmul_triton(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 
 # ============================================================================
-# CoralNPU Triton Backend 适配
+# NPU Triton Backend 适配
 # ============================================================================
 
-class CoralNPUTritonBackend:
+class NPUTritonBackend:
     """
-    CoralNPU Triton 后端适配器。
+    NPU Triton 后端适配器。
 
-    将 Triton IR 翻译为 CoralNPU RISC-V 指令。
+    将 Triton IR 翻译为 NPU RISC-V 指令。
     """
 
     def __init__(self):
-        self.arch = "rv32imf_zve32x_zvt"  # CoralNPU ISA
-        self.logger = logging.getLogger("CoralNPUTritonBackend")
+        self.arch = "rv32imf_zve32x_zvt"  # NPU ISA
+        self.logger = logging.getLogger("NPUTritonBackend")
 
     def translate_load(self, ir_node) -> str:
         """
@@ -181,7 +181,7 @@ class CoralNPUTritonBackend:
 
     def translate_dot(self, ir_node) -> str:
         """
-        Triton tl.dot → CoralNPU VME 矩阵乘加指令
+        Triton tl.dot → NPU VME 矩阵乘加指令
 
         Triton IR: %acc = dot %a, %b
         RISC-V:    zvt.macc vt0, mt0, mt1
@@ -322,12 +322,12 @@ def test_matmul_triton():
 
 
 def test_backend_codegen():
-    """测试 CoralNPU Backend 代码生成"""
+    """测试 NPU Backend 代码生成"""
     print("\n" + "=" * 60)
-    print("Test: CoralNPU Backend Codegen")
+    print("Test: NPU Backend Codegen")
     print("=" * 60)
 
-    backend = CoralNPUTritonBackend()
+    backend = NPUTritonBackend()
 
     # 模拟 Triton IR
     class IRNode:

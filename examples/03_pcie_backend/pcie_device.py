@@ -1,8 +1,8 @@
 """
 PCIe 设备抽象层
 
-通过 /sys/bus/pci/ 和 /dev/uio* 与 CoralNPU PCIe 设备通信。
-在仿真模式下，使用 CoralNPU 仿真器替代真实 PCIe 访问。
+通过 /sys/bus/pci/ 和 /dev/uio* 与 NPU PCIe 设备通信。
+在仿真模式下，使用 NPU 仿真器替代真实 PCIe 访问。
 """
 
 import mmap

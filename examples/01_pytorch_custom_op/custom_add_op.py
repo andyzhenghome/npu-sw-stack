@@ -1,7 +1,7 @@
 """
 PyTorch 自定义算子示例: torch.library 注册 + 自定义后端 dispatch
 
-本示例演示如何为 CoralNPU 注册自定义算子，包括:
+本示例演示如何为 NPU 注册自定义算子，包括:
 1. torch.library.define - 定义算子签名
 2. torch.library.impl - CPU fallback (调试用)
 3. torch.library.impl - NPU 后端 dispatch
@@ -22,19 +22,19 @@ logger = logging.getLogger(__name__)
 # 定义 matmul 算子签名
 # 格式: "namespace::op_name", "返回类型(参数类型)"
 torch.library.define(
-    "coralnpu::matmul",
+    "npu::matmul",
     "Tensor(Tensor, Tensor) -> Tensor"
 )
 
 # 定义 rms_norm 算子签名
 torch.library.define(
-    "coralnpu::rms_norm",
+    "npu::rms_norm",
     "Tensor(Tensor, Tensor, float) -> Tensor"
 )
 
 # 定义 flash_attention 算子签名
 torch.library.define(
-    "coralnpu::flash_attn",
+    "npu::flash_attn",
     "Tensor(Tensor, Tensor, Tensor, float) -> Tensor"
 )
 
@@ -43,20 +43,20 @@ torch.library.define(
 # Step 2: CPU Fallback 实现 (用于调试和验证)
 # ============================================================================
 
-def coralnpu_matmul_cpu(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+def npu_matmul_cpu(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """CPU fallback: 用于验证算子逻辑正确性"""
     logger.debug(f"CPU matmul: a.shape={a.shape}, b.shape={b.shape}")
     return torch.matmul(a, b)
 
 
-def coralnpu_rms_norm_cpu(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+def npu_rms_norm_cpu(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """CPU fallback: RMS Normalization"""
     variance = x.to(torch.float32).pow(2).mean(dim=-1, keepdim=True)
     x = x * torch.rsqrt(variance + eps)
     return (x * weight).to(x.dtype)
 
 
-def coralnpu_flash_attn_cpu(
+def npu_flash_attn_cpu(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float
 ) -> torch.Tensor:
     """CPU fallback: Flash Attention"""
@@ -66,21 +66,21 @@ def coralnpu_flash_attn_cpu(
 
 
 # 注册 CPU fallback
-torch.library.impl("coralnpu::matmul", "CPU", coralnpu_matmul_cpu)
-torch.library.impl("coralnpu::rms_norm", "CPU", coralnpu_rms_norm_cpu)
-torch.library.impl("coralnpu::flash_attn", "CPU", coralnpu_flash_attn_cpu)
+torch.library.impl("npu::matmul", "CPU", npu_matmul_cpu)
+torch.library.impl("npu::rms_norm", "CPU", npu_rms_norm_cpu)
+torch.library.impl("npu::flash_attn", "CPU", npu_flash_attn_cpu)
 
 
 # ============================================================================
-# Step 3: CoralNPU 后端实现 (dispatch 到 NPU)
+# Step 3: NPU 后端实现 (dispatch 到 NPU)
 # ============================================================================
 
-class CoralNPUDispatcher:
+class NPUDispatcher:
     """
-    CoralNPU 算子调度器。
+    NPU 算子调度器。
 
-    负责将 PyTorch 算子 dispatch 到 CoralNPU Runtime。
-    在仿真模式下，使用 CoralNPU 仿真器；在硬件模式下，使用 PCIe Runtime。
+    负责将 PyTorch 算子 dispatch 到 NPU Runtime。
+    在仿真模式下，使用 NPU 仿真器；在硬件模式下，使用 PCIe Runtime。
     """
 
     def __init__(self, mode="sim"):
@@ -95,16 +95,16 @@ class CoralNPUDispatcher:
     def runtime(self):
         if self._runtime is None:
             if self.mode == "sim":
-                from coralnpu_sim_runtime import CoralNPUSimRuntime
-                self._runtime = CoralNPUSimRuntime()
+                from npu_sim_runtime import NPUSimRuntime
+                self._runtime = NPUSimRuntime()
             else:
-                from npu_pcie_runtime import CoralNPUHWRuntime
-                self._runtime = CoralNPUHWRuntime()
+                from npu_pcie_runtime import NPUHWRuntime
+                self._runtime = NPUHWRuntime()
         return self._runtime
 
     def matmul(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         """Dispatch matmul 到 NPU"""
-        logger.info(f"Dispatching matmul to CoralNPU ({self.mode})")
+        logger.info(f"Dispatching matmul to NPU ({self.mode})")
         # 1. 将 tensor 数据拷贝到 NPU 内存
         npu_a = self.runtime.copy_to_npu(a)
         npu_b = self.runtime.copy_to_npu(b)
@@ -114,14 +114,14 @@ class CoralNPUDispatcher:
         return self.runtime.copy_from_npu(npu_c)
 
     def rms_norm(self, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-        logger.info(f"Dispatching rms_norm to CoralNPU ({self.mode})")
+        logger.info(f"Dispatching rms_norm to NPU ({self.mode})")
         npu_x = self.runtime.copy_to_npu(x)
         npu_weight = self.runtime.copy_to_npu(weight)
         npu_out = self.runtime.execute_rms_norm(npu_x, npu_weight, eps)
         return self.runtime.copy_from_npu(npu_out)
 
     def flash_attn(self, q, k, v, scale):
-        logger.info(f"Dispatching flash_attn to CoralNPU ({self.mode})")
+        logger.info(f"Dispatching flash_attn to NPU ({self.mode})")
         npu_q = self.runtime.copy_to_npu(q)
         npu_k = self.runtime.copy_to_npu(k)
         npu_v = self.runtime.copy_to_npu(v)
@@ -136,36 +136,36 @@ _dispatcher = None
 def _get_dispatcher():
     global _dispatcher
     if _dispatcher is None:
-        _dispatcher = CoralNPUDispatcher(mode="sim")
+        _dispatcher = NPUDispatcher(mode="sim")
     return _dispatcher
 
 
-def coralnpu_matmul_npu(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+def npu_matmul_npu(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """NPU 实现: matmul"""
     return _get_dispatcher().matmul(a, b)
 
 
-def coralnpu_rms_norm_npu(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+def npu_rms_norm_npu(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """NPU 实现: rms_norm"""
     return _get_dispatcher().rms_norm(x, weight, eps)
 
 
-def coralnpu_flash_attn_npu(q, k, v, scale):
+def npu_flash_attn_npu(q, k, v, scale):
     """NPU 实现: flash_attn"""
     return _get_dispatcher().flash_attn(q, k, v, scale)
 
 
 # 注册 NPU 后端
-torch.library.impl("coralnpu::matmul", "coralnpu", coralnpu_matmul_npu)
-torch.library.impl("coralnpu::rms_norm", "coralnpu", coralnpu_rms_norm_npu)
-torch.library.impl("coralnpu::flash_attn", "coralnpu", coralnpu_flash_attn_npu)
+torch.library.impl("npu::matmul", "npu", npu_matmul_npu)
+torch.library.impl("npu::rms_norm", "npu", npu_rms_norm_npu)
+torch.library.impl("npu::flash_attn", "npu", npu_flash_attn_npu)
 
 
 # ============================================================================
 # Step 4: 自定义 PyTorch 后端 (torch.compile backend)
 # ============================================================================
 
-def coralnpu_backend_fn(model: torch.fx.GraphModule, example_inputs):
+def npu_backend_fn(model: torch.fx.GraphModule, example_inputs):
     """
     torch.compile 的自定义后端函数。
 
@@ -175,17 +175,17 @@ def coralnpu_backend_fn(model: torch.fx.GraphModule, example_inputs):
 
     for node in model.graph.nodes:
         if node.op == "call_function":
-            # 将 torch.matmul 替换为 coralnpu::matmul
+            # 将 torch.matmul 替换为 npu::matmul
             if node.target == torch.matmul:
                 with model.graph.inserting_after(node):
                     new_node = model.graph.create_node(
                         "call_function",
-                        target=torch.ops.coralnpu.matmul.default,
+                        target=torch.ops.npu.matmul.default,
                         args=node.args,
                     )
                 node.replace_all_uses_with(new_node)
                 model.graph.erase_node(node)
-                logger.debug(f"Replaced torch.matmul → coralnpu::matmul")
+                logger.debug(f"Replaced torch.matmul → npu::matmul")
 
     model.graph.lint()
     model.recompile()
@@ -206,10 +206,10 @@ def test_basic_dispatch():
     b = torch.randn(128, 128)
 
     # CPU 结果
-    cpu_result = coralnpu_matmul_cpu(a, b)
+    cpu_result = npu_matmul_cpu(a, b)
 
     # NPU 结果 (仿真)
-    npu_result = coralnpu_matmul_npu(a, b)
+    npu_result = npu_matmul_npu(a, b)
 
     # 对比
     diff = (cpu_result - npu_result).abs().max().item()
@@ -243,7 +243,7 @@ def test_torch_compile():
     x = torch.randn(4, 128)
 
     # 编译 (使用自定义后端)
-    compiled_model = torch.compile(model, backend=coralnpu_backend_fn)
+    compiled_model = torch.compile(model, backend=npu_backend_fn)
 
     # 运行
     with torch.no_grad():
@@ -260,12 +260,12 @@ def test_op_registration():
     print("Test 3: Operator Registration")
     print("=" * 60)
 
-    # 列出已注册的 coralnpu 算子
-    ops = torch.library.list_names("coralnpu")
-    print(f"Registered coralnpu ops: {ops}")
+    # 列出已注册的 npu 算子
+    ops = torch.library.list_names("npu")
+    print(f"Registered npu ops: {ops}")
 
     for op_name in ops:
-        op = getattr(torch.ops.coralnpu, op_name)
+        op = getattr(torch.ops.npu, op_name)
         print(f"  {op_name}: {op}")
 
     print("PASSED ✓")

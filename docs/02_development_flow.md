@@ -1,6 +1,6 @@
 # 开发流程指南
 
-本文档描述从零开始为 CoralNPU 构建软件栈的完整开发流程，按阶段逐步推进。
+本文档描述从零开始为 NPU 构建软件栈的完整开发流程，按阶段逐步推进。
 
 ---
 
@@ -15,10 +15,10 @@
 │  ├── PyTorch 2.x (CPU 模式)                     │
 │  ├── Triton (开发模式)                           │
 │  ├── vLLM (可选, 后期集成)                       │
-│  └── CoralNPU 仿真器 (Verilator)                 │
+│  └── NPU 仿真器 (Verilator)                 │
 │                                                  │
 │  NPU SoC (PCIe Device)                          │
-│  ├── CoralNPU Core (RV32IMF + RVV + VME)        │
+│  ├── NPU Core (RV32IMF + RVV + VME)        │
 │  ├── PCIe Endpoint                              │
 │  └── DDR Controller                             │
 └─────────────────────────────────────────────────┘
@@ -47,12 +47,12 @@ pip install vllm
 pip install numpy pyelftools
 ```
 
-### 0.3 验证 CoralNPU 仿真器
+### 0.3 验证 NPU 仿真器
 
 ```bash
-cd /home/zhaoqing/work/coralnpu
+cd /home/zhaoqing/work/npu
 bazel build //tests/verilator_sim:core_mini_axi_sim
-bazel build //examples:coralnpu_v2_hello_world_add_floats
+bazel build //examples:npu_v2_hello_world_add_floats
 # 验证仿真器可运行
 ```
 
@@ -65,11 +65,11 @@ bazel build //examples:coralnpu_v2_hello_world_add_floats
 ```python
 # torch.library 三步走:
 # 1. 定义算子签名
-torch.library.define("coralnpu::my_op", "Tensor(Tensor, Tensor) -> Tensor")
+torch.library.define("npu::my_op", "Tensor(Tensor, Tensor) -> Tensor")
 # 2. 提供 CPU fallback (用于调试)
-torch.library.impl("coralnpu::my_op", "CPU", cpu_fallback_fn)
+torch.library.impl("npu::my_op", "CPU", cpu_fallback_fn)
 # 3. 提供 NPU 实现 (dispatch 到你的后端)
-torch.library.impl("coralnpu::my_op", "coralnpu", npu_impl_fn)
+torch.library.impl("npu::my_op", "npu", npu_impl_fn)
 ```
 
 ### 1.2 开发步骤
@@ -94,21 +94,21 @@ import torch
 import torch.library
 
 # Step 1: 定义算子
-torch.library.define("coralnpu::matmul", "Tensor(Tensor, Tensor) -> Tensor")
+torch.library.define("npu::matmul", "Tensor(Tensor, Tensor) -> Tensor")
 
 # Step 2: CPU fallback (调试用)
 def matmul_cpu(a, b):
     return torch.matmul(a, b)
 
-torch.library.impl("coralnpu::matmul", "CPU", matmul_cpu)
+torch.library.impl("npu::matmul", "CPU", matmul_cpu)
 
 # Step 3: NPU 实现 (调用你的后端)
 def matmul_npu(a, b):
-    # 这里会 dispatch 到 CoralNPU Runtime
+    # 这里会 dispatch 到 NPU Runtime
     from npu_runtime import NPUExecutor
     return NPUExecutor.matmul(a, b)
 
-torch.library.impl("coralnpu::matmul", "coralnpu", matmul_npu)
+torch.library.impl("npu::matmul", "npu", matmul_npu)
 
 # Step 4: 使用
 model = torch.nn.Sequential(
@@ -118,10 +118,10 @@ model = torch.nn.Sequential(
 )
 # 将模型放到 NPU 上
 for param in model.parameters():
-    param.data = param.data.to("coralnpu")
+    param.data = param.data.to("npu")
 
 # 编译并运行
-compiled = torch.compile(model, backend="coralnpu")
+compiled = torch.compile(model, backend="npu")
 output = compiled(torch.randn(1, 128))
 ```
 
@@ -182,13 +182,13 @@ def matmul_kernel(
     tl.store(c_ptrs, c, mask=offs_m[:, None] < M and offs_n[None, :] < N)
 ```
 
-### 2.2 CoralNPU Triton Backend
+### 2.2 NPU Triton Backend
 
 ```
 Triton Kernel (Python DSL)
     ↓ Triton Frontend
 Triton IR (MLIR)
-    ↓ CoralNPU Backend (你的代码)
+    ↓ NPU Backend (你的代码)
     ├── 向量化: tl.load → vle32.v (向量 load)
     ├── 计算: tl.dot → vfmacc.vv (向量 FMA) 或 zvt.macc (矩阵乘)
     ├── 归约: tl.sum → vfredsum.vs (向量归约)
@@ -196,7 +196,7 @@ Triton IR (MLIR)
     ↓
 RISC-V RVV 指令序列
     ↓ 汇编/链接
-CoralNPU ELF 可执行文件
+NPU ELF 可执行文件
 ```
 
 ### 2.3 开发步骤
@@ -204,16 +204,16 @@ CoralNPU ELF 可执行文件
 ```
 Step 1: 编写 Triton Kernel (先用 GPU 后端验证逻辑)
     ↓
-Step 2: 实现 CoralNPU Triton Backend
-│   ├── 注册后端: triton.register_backend("coralnpu", CoralNPUTritonBackend)
+Step 2: 实现 NPU Triton Backend
+│   ├── 注册后端: triton.register_backend("npu", NPUTritonBackend)
 │   ├── 实现 IR 翻译: Triton IR → RISC-V 指令
 │   └── 实现代码生成: 生成 .s 文件 → 编译为 ELF
     ↓
 Step 3: 集成 PyTorch Dispatch
 │   ├── PyTorch Op → Triton Kernel 调用
-│   └── Triton Kernel → CoralNPU Backend → ELF
+│   └── Triton Kernel → NPU Backend → ELF
     ↓
-Step 4: 在 CoralNPU 仿真器上验证
+Step 4: 在 NPU 仿真器上验证
     └── 对比 GPU 结果 vs NPU 结果
 ```
 
@@ -307,38 +307,38 @@ class NPUExecutor:
 vLLM 原始架构 (GPU):
   Engine → Scheduler → ModelRunner → Worker → torch.nn.Module → CUDA
 
-CoralNPU 适配架构:
-  Engine → Scheduler → ModelRunner → CoralNPUWorker → torch.nn.Module
+NPU 适配架构:
+  Engine → Scheduler → ModelRunner → NPUWorker → torch.nn.Module
                                                               ↓
-                                                    coralnpu::matmul (dispatch)
+                                                    npu::matmul (dispatch)
                                                               ↓
-                                                    NPUExecutor → PCIe → CoralNPU
+                                                    NPUExecutor → PCIe → NPU
 ```
 
 ### 4.2 关键集成点
 
 ```python
 # 1. 自定义 Worker
-class CoralNPUWorker(vllm.Worker):
+class NPUWorker(vllm.Worker):
     def __init__(self, ...):
         self.npu = NPUExecutor()  # 初始化 NPU
         self.model = load_deepseek_model(...)
 
     def execute_model(self, model_input):
         # model_input: dict with input_ids, positions, etc.
-        # 所有 tensor 的 device = "coralnpu"
+        # 所有 tensor 的 device = "npu"
         return self.model(model_input)
 
 # 2. 自定义 ModelRunner
-class CoralNPUModelRunner(vllm.ModelRunner):
+class NPUModelRunner(vllm.ModelRunner):
     def __init__(self, ...):
-        self.worker = CoralNPUWorker(...)
+        self.worker = NPUWorker(...)
 
     def execute_model(self, ...):
         return self.worker.execute_model(...)
 
 # 3. 自定义 Attention (PagedAttention → NPU)
-class CoralNPUSdpaAttention(vllm.SdpaAttention):
+class NPUSdpaAttention(vllm.SdpaAttention):
     def forward(self, ...):
         # 使用 Triton Flash Attention kernel
         return flash_attention_npu(query, key, value, ...)
@@ -414,7 +414,7 @@ Host DDR:                          NPU DDR:
 | M0 | 环境搭建 + 仿真器验证 | `bazel build` 通过 | 1 周 |
 | M1 | PyTorch 自定义算子 (CPU fallback) | `torch.compile` 正确 dispatch | 2 周 |
 | M2 | Triton Kernel (GPU 验证) | Triton 编译通过, 结果正确 | 3 周 |
-| M3 | CoralNPU Triton Backend | NPU 仿真器上运行通过 | 4 周 |
+| M3 | NPU Triton Backend | NPU 仿真器上运行通过 | 4 周 |
 | M4 | PCIe Runtime (仿真模式) | 端到端 DMA + 执行 | 3 周 |
 | M5 | vLLM 集成 (仿真模式) | DeepSeek 推理输出正确 | 4 周 |
 | M6 | 硬件验证 (真实 PCIe) | 硬件上推理通过 | 4 周 |

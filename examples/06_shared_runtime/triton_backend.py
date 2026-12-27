@@ -9,15 +9,15 @@ Triton 的后端机制:
 注册流程:
 ┌──────────────────────────────────────────────────────────────┐
 │  1. 实现 TritonBackend 接口                                   │
-│  2. 注册: triton.backends.register("coralnpu", backend)      │
-│     或 entry_points: triton.backends = coralnpu = ...         │
+│  2. 注册: triton.backends.register("npu", backend)      │
+│     或 entry_points: triton.backends = npu = ...         │
 │                                                              │
 │  3. Triton 编译流程:                                          │
 │     Triton DSL → Triton IR → Backend.codegen()               │
 │     → RISC-V 汇编 → ELF → 共享 Runtime.load_kernel()         │
 └──────────────────────────────────────────────────────────────┘
 
-指令映射 (Triton IR → CoralNPU RISC-V):
+指令映射 (Triton IR → NPU RISC-V):
   tl.load   → vle32.v   (向量 load)
   tl.store  → vse32.v   (向量 store)
   tl.dot    → zvt.macc  (VME 矩阵乘加)
@@ -30,18 +30,18 @@ Triton 的后端机制:
 import logging
 from typing import Any, Dict, List, Optional
 
-logger = logging.getLogger("TritonCoralNPUBackend")
+logger = logging.getLogger("TritonNPUBackend")
 
-from coralnpu_runtime import CoralNPURuntime
+from npu_runtime import NPURuntime
 
 
 # ============================================================================
 # Triton Backend 实现
 # ============================================================================
 
-class CoralNPUTritonBackend:
+class NPUTritonBackend:
     """
-    CoralNPU Triton 硬件后端。
+    NPU Triton 硬件后端。
 
     Triton 编译器调用链:
     ┌────────────┐    ┌──────────────┐    ┌──────────────────────────┐
@@ -53,7 +53,7 @@ class CoralNPUTritonBackend:
     """
 
     def __init__(self):
-        self.runtime = CoralNPURuntime.instance()
+        self.runtime = NPURuntime.instance()
         self.arch = "rv32imf_zve32x_zvt"
         self.abi = "lp64"
         logger.info(f"Triton backend: {self.arch}")
@@ -62,7 +62,7 @@ class CoralNPUTritonBackend:
 
     def hash(self) -> str:
         """后端唯一标识"""
-        return "coralnpu-v1"
+        return "npu-v1"
 
     def supports(self, op: str, *args, **kwargs) -> bool:
         """算子支持检查"""
@@ -87,7 +87,7 @@ class CoralNPUTritonBackend:
 
     def make_ir(self, kernel, options):
         """Triton Kernel → 内部 IR"""
-        return CoralNPUIR(kernel)
+        return NPUIR(kernel)
 
     def codegen(self, ir, kernel_name: str = "kernel") -> bytes:
         """
@@ -191,7 +191,7 @@ class CoralNPUTritonBackend:
     def _asm_to_elf(self, asm: str, kernel_name: str) -> bytes:
         """汇编 → 机器码 → ELF
 
-        实际调用 CoralNPU 工具链:
+        实际调用 NPU 工具链:
           riscv32-unknown-elf-as → riscv32-unknown-elf-ld
         """
         import tempfile
@@ -211,7 +211,7 @@ class CoralNPUTritonBackend:
                 check=True,
             )
             subprocess.run(
-                ["riscv32-unknown-elf-ld", "-T", "coralnpu_tcm.ld",
+                ["riscv32-unknown-elf-ld", "-T", "npu_tcm.ld",
                  "-o", elf_path, obj_path],
                 check=True,
             )
@@ -223,7 +223,7 @@ class CoralNPUTritonBackend:
 # IR 表示
 # ============================================================================
 
-class CoralNPUIR:
+class NPUIR:
     def __init__(self, kernel):
         self.kernel = kernel
         self.instructions = []
@@ -242,25 +242,25 @@ class CoralNPUIR:
 # ============================================================================
 
 def register_triton_backend():
-    """注册 CoralNPU 后端到 Triton"""
-    backend = CoralNPUTritonBackend()
+    """注册 NPU 后端到 Triton"""
+    backend = NPUTritonBackend()
 
     # 方式 1: 直接注册
     try:
         import triton.backends
-        triton.backends.register("coralnpu", backend)
+        triton.backends.register("npu", backend)
         logger.info("Triton backend registered via triton.backends")
     except (ImportError, AttributeError):
         pass
 
     # 方式 2: 环境变量
     import os
-    os.environ["TRITON_DEFAULT_BACKEND"] = "coralnpu"
+    os.environ["TRITON_DEFAULT_BACKEND"] = "npu"
 
     # 方式 3: entry_points (生产)
     # pyproject.toml:
     # [project.entry-points."triton.backends"]
-    # coralnpu = "coralnpu_triton_backend:CoralNPUTritonBackend"
+    # npu = "npu_triton_backend:NPUTritonBackend"
     logger.info("Triton backend registered (env var)")
 
     return backend
@@ -276,12 +276,12 @@ def demo_shared_runtime():
     print("Shared Runtime Verification")
     print("=" * 60)
 
-    from coralnpu_runtime import CoralNPURuntime
+    from npu_runtime import NPURuntime
 
     # 三层各自获取 runtime (应该是同一个实例)
-    rt1 = CoralNPURuntime.instance("sim")
-    rt2 = CoralNPURuntime.instance("sim")
-    rt3 = CoralNPURuntime.instance("sim")
+    rt1 = NPURuntime.instance("sim")
+    rt2 = NPURuntime.instance("sim")
+    rt3 = NPURuntime.instance("sim")
 
     assert rt1 is rt2 is rt3, "Runtime instances differ!"
     print(f"  PyTorch adapter runtime:  {id(rt1):#x}")

@@ -1,6 +1,6 @@
 # 三层共享 Runtime 架构
 
-本文档描述 PyTorch / vLLM / Triton 三层框架如何通过各自的插件机制共享一套 CoralNPU Runtime。
+本文档描述 PyTorch / vLLM / Triton 三层框架如何通过各自的插件机制共享一套 NPU Runtime。
 
 ---
 
@@ -14,7 +14,7 @@
 │  ┌─────────────┐  privateuse1   ┌────────────────────────────────┐    │
 │  │  PyTorch    │ ─────────────→ │                                │    │
 │  │             │  torch.library │                                │    │
-│  │  · 模型定义  │  .impl(pu1)   │     CoralNPU Runtime            │    │
+│  │  · 模型定义  │  .impl(pu1)   │     NPU Runtime            │    │
 │  │  · torch    │               │     (唯一实现, 三层共享)         │    │
 │  │  .compile   │               │                                │    │
 │  │  · tensor   │               │  · alloc()       内存分配       │    │
@@ -31,7 +31,7 @@
 │  └─────────────┘               │  └──────────────────────────┘  │    │
 │                                │  ┌──────────────────────────┐  │    │
 │  ┌─────────────┐  hardware     │  │ Sim Layer (sim 模式)     │  │    │
-│  │  Triton     │ ─────────────→ │  │  · coralnpu_v2_sim_pybind│  │    │
+│  │  Triton     │ ─────────────→ │  │  · npu_v2_sim_pybind│  │    │
 │  │             │  backend      │  │  · 内存直接访问          │  │    │
 │  │  · Kernel   │               │  └──────────────────────────┘  │    │
 │  │  · IR 编译   │               │                                │    │
@@ -39,7 +39,7 @@
 │  └─────────────┘                                                       │
 │                                                                         │
 ├─────────────────────────────────────────────────────────────────────────┤
-│                    CoralNPU SoC (PCIe Device)                          │
+│                    NPU SoC (PCIe Device)                          │
 │  ┌──────────────────────────────────────────────────────────────────┐  │
 │  │  Scalar Core + RVV Vector Engine + VME Matrix Engine             │  │
 │  │  ITCM (8KB) + DTCM (32KB) + DDR (64MB)                           │  │
@@ -56,16 +56,16 @@
 ```
 PyTorch 自定义后端机制 (privateuse1):
 
-  torch._C._register_private_use1_backend("coralnpu")
+  torch._C._register_private_use1_backend("npu")
       │
       ├── 设备字符串: "privateuseone"
       ├── tensor.to("privateuseone") 可用
       │
       └── 算子 dispatch:
-          torch.library.define("coralnpu::matmul", "Tensor(Tensor, Tensor) -> Tensor")
-          torch.library.impl("coralnpu::matmul", "privateuseone", matmul_fn)
+          torch.library.define("npu::matmul", "Tensor(Tensor, Tensor) -> Tensor")
+          torch.library.impl("npu::matmul", "privateuseone", matmul_fn)
               │
-              └── matmul_fn() → CoralNPURuntime (共享)
+              └── matmul_fn() → NPURuntime (共享)
 ```
 
 **关键点**:
@@ -78,8 +78,8 @@ PyTorch 自定义后端机制 (privateuse1):
 
 ```python
 # 核心注册代码
-torch._C._register_private_use1_backend("coralnpu")
-torch.library.impl("coralnpu::matmul", "privateuseone", matmul_pu1)
+torch._C._register_private_use1_backend("npu")
+torch.library.impl("npu::matmul", "privateuseone", matmul_pu1)
 
 # matmul_pu1 内部调用共享 Runtime
 def matmul_pu1(a, b):
@@ -95,17 +95,17 @@ def matmul_pu1(a, b):
 ```
 vLLM 平台插件机制:
 
-  vllm.platforms.current_platform = CoralNPUPlatform
+  vllm.platforms.current_platform = NPUPlatform
       │
-      ├── get_device_name() → "coralnpu"
+      ├── get_device_name() → "npu"
       ├── get_device_total_memory() → 64MB
-      ├── create_worker() → CoralNPUWorker
+      ├── create_worker() → NPUWorker
       │
       └── Worker.execute_model()
           │
           └── model.forward() → PyTorch ops
               → privateuseone dispatch
-              → CoralNPURuntime (共享)
+              → NPURuntime (共享)
 ```
 
 **关键点**:
@@ -117,16 +117,16 @@ vLLM 平台插件机制:
 **文件**: `examples/06_shared_runtime/vllm_platform.py`
 
 ```python
-class CoralNPUPlatform:
+class NPUPlatform:
     @staticmethod
     def get_device_name():
-        return "coralnpu"
+        return "npu"
 
     def create_worker(self, ...):
-        return CoralNPUWorker(runtime=self.runtime, ...)
+        return NPUWorker(runtime=self.runtime, ...)
 
 # 注册
-vllm.platforms.current_platform = CoralNPUPlatform()
+vllm.platforms.current_platform = NPUPlatform()
 ```
 
 ### 3. Triton: Hardware Backend
@@ -134,11 +134,11 @@ vllm.platforms.current_platform = CoralNPUPlatform()
 ```
 Triton 后端机制:
 
-  triton.backends.register("coralnpu", CoralNPUTritonBackend)
+  triton.backends.register("npu", NPUTritonBackend)
       │
-      ├── hash() → "coralnpu-v1"
+      ├── hash() → "npu-v1"
       ├── supports(op) → True/False
-      ├── make_ir(kernel) → CoralNPUIR
+      ├── make_ir(kernel) → NPUIR
       ├── codegen(ir) → ELF binary
       │       │
       │       ├── IR → RISC-V 汇编
@@ -157,10 +157,10 @@ Triton 后端机制:
 **文件**: `examples/06_shared_runtime/triton_backend.py`
 
 ```python
-class CoralNPUTritonBackend:
-    def hash(self): return "coralnpu-v1"
+class NPUTritonBackend:
+    def hash(self): return "npu-v1"
     def supports(self, op): return supported_ops.get(op, False)
-    def make_ir(self, kernel): return CoralNPUIR(kernel)
+    def make_ir(self, kernel): return NPUIR(kernel)
     def codegen(self, ir, name):
         asm = self._ir_to_asm(ir, name)     # IR → RISC-V 汇编
         elf = self._asm_to_elf(asm, name)   # 汇编 → ELF
@@ -175,9 +175,9 @@ class CoralNPUTritonBackend:
 ### 唯一实现
 
 ```python
-# runtime/coralnpu_runtime.py
+# runtime/npu_runtime.py
 
-class CoralNPURuntime:
+class NPURuntime:
     _instance = None  # 单例
 
     @classmethod
@@ -191,15 +191,15 @@ class CoralNPURuntime:
 
 ```python
 # PyTorch 层
-runtime = CoralNPURuntime.instance("sim")
+runtime = NPURuntime.instance("sim")
 runtime.copy_tensor_to_npu(data)
 
 # vLLM 层
-platform = CoralNPUPlatform()
+platform = NPUPlatform()
 platform.runtime.copy_tensor_to_npu(data)  # 同一个实例
 
 # Triton 层
-backend = CoralNPUTritonBackend()
+backend = NPUTritonBackend()
 backend.runtime.load_kernel(elf)  # 同一个实例
 ```
 
@@ -226,20 +226,20 @@ backend.runtime.load_kernel(elf)  # 同一个实例
 用户: POST /v1/chat/completions {"prompt": "Hello"}
 
 1. vLLM Engine 接收
-   └→ vLLM Platform Plugin: CoralNPUPlatform
-       └→ CoralNPUWorker.execute_model(input_ids)
+   └→ vLLM Platform Plugin: NPUPlatform
+       └→ NPUWorker.execute_model(input_ids)
 
 2. PyTorch 模型前向
-   └→ coralnpu::matmul (privateuseone dispatch)
-       └→ CoralNPURuntime.copy_h2d()     ← 共享 Runtime
-       └→ CoralNPURuntime.launch_kernel()
-       └→ CoralNPURuntime.sync()
-       └→ CoralNPURuntime.copy_d2h()
+   └→ npu::matmul (privateuseone dispatch)
+       └→ NPURuntime.copy_h2d()     ← 共享 Runtime
+       └→ NPURuntime.launch_kernel()
+       └→ NPURuntime.sync()
+       └→ NPURuntime.copy_d2h()
 
 3. Triton 编译 (首次)
-   └→ Triton Backend: CoralNPUTritonBackend
+   └→ Triton Backend: NPUTritonBackend
        └→ codegen() → RISC-V ELF
-       └→ CoralNPURuntime.load_kernel()  ← 共享 Runtime
+       └→ NPURuntime.load_kernel()  ← 共享 Runtime
 
 4. NPU 执行
    └→ PCIe DMA: Host → DTCM
@@ -253,26 +253,26 @@ backend.runtime.load_kernel(elf)  # 同一个实例
 
 ```
 Phase 1: Runtime 基础
-├── 实现 CoralNPURuntime (内存 + 搬运 + 执行)
-├── sim 模式: 对接 coralnpu_v2_sim_pybind
+├── 实现 NPURuntime (内存 + 搬运 + 执行)
+├── sim 模式: 对接 npu_v2_sim_pybind
 └── 验证: 简单的 alloc/copy/launch
 
 Phase 2: Triton Backend
-├── 实现 CoralNPUTritonBackend
+├── 实现 NPUTritonBackend
 ├── Triton IR → RISC-V 汇编翻译
 ├── codegen → ELF → Runtime.load_kernel()
 └── 验证: Triton kernel 在 NPU 上运行
 
 Phase 3: PyTorch privateuse1
-├── torch._C._register_private_use1_backend("coralnpu")
+├── torch._C._register_private_use1_backend("npu")
 ├── torch.library.impl(..., "privateuseone", fn)
 ├── fn 调用共享 Runtime
 └── 验证: tensor.to("privateuseone") + 算子 dispatch
 
 Phase 4: vLLM Platform Plugin
-├── 实现 CoralNPUPlatform
+├── 实现 NPUPlatform
 ├── 注册: vllm.platforms.current_platform
-├── CoralNPUWorker + ModelRunner
+├── NPUWorker + ModelRunner
 └── 验证: 端到端推理
 
 Phase 5: DeepSeek 集成
@@ -284,9 +284,9 @@ Phase 5: DeepSeek 集成
 
 ---
 
-## 与 CoralNPU Google 栈的关系
+## 与 NPU Google 栈的关系
 
-| | Google CoralNPU 栈 | 本架构 (自研 NPU) |
+| | Google NPU 栈 | 本架构 (自研 NPU) |
 |---|---|---|
 | **算子实现** | 手写 RVV C++ (`__riscv_vle8_v_i8m1`) | Triton Backend 自动生成 |
 | **框架** | LiteRT Micro (TFLite) | PyTorch + vLLM |
@@ -294,5 +294,5 @@ Phase 5: DeepSeek 集成
 | **编译** | Bazel + RISC-V 工具链 | Triton + RISC-V 工具链 |
 | **适用** | TinyML (手表/眼镜) | LLM 推理 (DeepSeek) |
 
-**共同底层**: 两者最终都生成 RISC-V RVV 指令在 CoralNPU 上执行。
+**共同底层**: 两者最终都生成 RISC-V RVV 指令在 NPU 上执行。
 区别在于上层抽象: Google 用手写 C++，我们用 Triton DSL 自动化。

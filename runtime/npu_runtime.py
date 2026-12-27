@@ -1,5 +1,5 @@
 """
-CoralNPU 统一运行时 (Shared Runtime) — NVIDIA 架构对齐
+NPU 统一运行时 (Shared Runtime) — NVIDIA 架构对齐
 
 三层框架 (PyTorch / vLLM / Triton) 共享的唯一 runtime 实现。
 
@@ -13,7 +13,7 @@ NVIDIA GPU 架构 (Ampere/Hopper):
 │        └───────────────┼───────────────┘                             │
 │                        ▼                                            │
 │  ┌──────────────────────────────────────────────────────────────┐   │
-│  │ CoralNPURuntime (NVIDIA-style)                                │   │
+│  │ NPURuntime (NVIDIA-style)                                │   │
 │  │  1. 构建 push buffer (线性命令流)                             │   │
 │  │  2. DMA → LPDDR push buffer 区域                             │   │
 │  │  3. 写 doorbell → 推进 put pointer                           │   │
@@ -67,7 +67,7 @@ try:
 except ImportError:
     np = None
 
-logger = logging.getLogger("CoralNPURuntime")
+logger = logging.getLogger("NPURuntime")
 
 
 # ============================================================================
@@ -185,12 +185,12 @@ class Semaphore:
 
 
 # ============================================================================
-# CoralNPU Runtime — NVIDIA 架构对齐
+# NPU Runtime — NVIDIA 架构对齐
 # ============================================================================
 
-class CoralNPURuntime:
+class NPURuntime:
     """
-    CoralNPU 统一运行时 — NVIDIA GPU 架构对齐。
+    NPU 统一运行时 — NVIDIA GPU 架构对齐。
 
     NVIDIA 关键机制:
     1. Push Buffer: 线性命令流 (不是离散命令包)
@@ -209,7 +209,7 @@ class CoralNPURuntime:
     _instance = None
 
     @classmethod
-    def instance(cls, mode: str = "sim") -> "CoralNPURuntime":
+    def instance(cls, mode: str = "sim") -> "NPURuntime":
         if cls._instance is None:
             cls._instance = cls(mode)
         return cls._instance
@@ -248,7 +248,7 @@ class CoralNPURuntime:
         if mode in ("qemu", "hw"):
             self._init_pcie()
 
-        logger.info(f"CoralNPURuntime[{mode}]: LPDDR={self.lpddr_size}B, "
+        logger.info(f"NPURuntime[{mode}]: LPDDR={self.lpddr_size}B, "
                      f"push_buffer={self.push_buffer_size}B, "
                      f"semaphore={self.semaphore_size}B, data={self.data_size}B")
 
@@ -508,7 +508,7 @@ class CoralNPURuntime:
     # ================================================================
 
     def get_device_name(self) -> str:
-        return "coralnpu"
+        return "npu"
 
     def get_total_memory(self) -> int:
         return self.lpddr_size

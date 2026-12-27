@@ -2,7 +2,7 @@
 Triton Flash Attention Kernel
 
 Flash Attention 是 LLM 推理的核心算子。 本示例演示如何用 Triton 编写
-Flash Attention 内核，以及如何映射到 CoralNPU 的 RVV 向量指令。
+Flash Attention 内核，以及如何映射到 NPU 的 RVV 向量指令。
 """
 
 import torch
@@ -40,7 +40,7 @@ def flash_attention_kernel(
     - 在线维护 running max (m) 和 running sum (l)
     - 避免在 HBM 中 materialize 完整的 N×N attention matrix
 
-    CoralNPU 映射:
+    NPU 映射:
     - Q × K^T (GEMM) → zvt.macc (VME 矩阵引擎)
     - softmax (在线) → vfredmax + vfredsum (向量归约)
     - P × V (GEMM) → zvt.macc (VME 矩阵引擎)
@@ -136,14 +136,14 @@ def flash_attention_triton(
 
 
 # ============================================================================
-# CoralNPU Flash Attention Backend 映射
+# NPU Flash Attention Backend 映射
 # ============================================================================
 
 FLASH_ATTN_NPU_MAPPING = """
-Flash Attention 在 CoralNPU 上的指令映射:
+Flash Attention 在 NPU 上的指令映射:
 
 ┌─────────────────────────────────────────────────────────────────────┐
-│  Triton IR 操作              │  CoralNPU 指令                      │
+│  Triton IR 操作              │  NPU 指令                      │
 ├─────────────────────────────────────────────────────────────────────┤
 │  q = tl.load(q_ptrs)        │  vle32.v v0, (q_addr)              │
 │  k = tl.load(k_ptrs)        │  vle32.v v1, (k_addr)              │
@@ -160,7 +160,7 @@ Flash Attention 在 CoralNPU 上的指令映射:
 └─────────────────────────────────────────────────────────────────────┘
 
 注意事项:
-1. tl.trans(k) (转置): CoralNPU VME 支持硬件转置 (zvt_mt), 无需软件转置
+1. tl.trans(k) (转置): NPU VME 支持硬件转置 (zvt_mt), 无需软件转置
 2. tl.exp: RISC-V 无向量 exp 指令, 使用标量循环或查表法
 3. 在线 softmax 的 correction factor (alpha) 需要标量运算
 4. 分块大小 BLOCK_M/BLOCK_N 应匹配 VME tile 大小 (推荐 64×64 或 128×128)

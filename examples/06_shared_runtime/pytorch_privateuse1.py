@@ -2,24 +2,24 @@
 PyTorch privateuse1 适配层
 
 PyTorch 的自定义后端机制: privateuse1
-- torch._C._register_private_use1_backend("coralnpu") 注册后端
+- torch._C._register_private_use1_backend("npu") 注册后端
 - 设备字符串: privateuseone
 - 算子 dispatch: torch.library.impl(..., "privateuseone")
 - 所有算子最终调用共享 Runtime
 
 注册流程:
 ┌──────────────────────────────────────────────────────────────┐
-│  1. torch._C._register_private_use1_backend("coralnpu")      │
+│  1. torch._C._register_private_use1_backend("npu")      │
 │     → PyTorch 内部创建 "privateuseone" 设备类型               │
 │                                                              │
-│  2. torch.library.define("coralnpu::matmul", ...)            │
+│  2. torch.library.define("npu::matmul", ...)            │
 │     → 定义算子签名                                            │
 │                                                              │
 │  3. torch.library.impl(..., "privateuseone", fn)             │
 │     → 注册 privateuseone 设备上的实现                        │
 │                                                              │
 │  4. tensor.to("privateuseone") 时, 算子自动 dispatch          │
-│     → fn() 调用 → CoralNPURuntime (共享)                    │
+│     → fn() 调用 → NPURuntime (共享)                    │
 └──────────────────────────────────────────────────────────────┘
 """
 
@@ -31,12 +31,12 @@ import numpy as np
 logger = logging.getLogger("PyTorchPrivateUse1")
 
 # 共享 Runtime
-from coralnpu_runtime import CoralNPURuntime
+from npu_runtime import NPURuntime
 
 
 def register_pytorch_backend(mode: str = "sim"):
     """
-    注册 CoralNPU 为 PyTorch privateuse1 后端。
+    注册 NPU 为 PyTorch privateuse1 后端。
 
     调用后:
     - torch.device("privateuseone") 可用
@@ -44,32 +44,32 @@ def register_pytorch_backend(mode: str = "sim"):
     - 所有注册的算子自动 dispatch
     """
     # 1. 注册 backend (核心 API)
-    torch._C._register_private_use1_backend("coralnpu")
+    torch._C._register_private_use1_backend("npu")
 
     # 2. 初始化共享 Runtime
-    runtime = CoralNPURuntime.instance(mode)
+    runtime = NPURuntime.instance(mode)
 
-    # 3. 注册 CoralNPU 算子
+    # 3. 注册 NPU 算子
     _register_ops(runtime)
 
-    logger.info("PyTorch privateuse1 backend registered: coralnpu")
+    logger.info("PyTorch privateuse1 backend registered: npu")
     return runtime
 
 
-def _register_ops(runtime: CoralNPURuntime):
-    """注册 CoralNPU 算子 (privateuseone dispatch)"""
+def _register_ops(runtime: NPURuntime):
+    """注册 NPU 算子 (privateuseone dispatch)"""
 
     import torch.library
 
     # ---- matmul ----
     torch.library.define(
-        "coralnpu::matmul",
+        "npu::matmul",
         "Tensor(Tensor, Tensor) -> Tensor",
     )
 
     # CPU fallback (调试用)
     torch.library.impl(
-        "coralnpu::matmul", "CPU",
+        "npu::matmul", "CPU",
         lambda a, b: torch.matmul(a, b),
     )
 
@@ -92,11 +92,11 @@ def _register_ops(runtime: CoralNPURuntime):
         result = runtime.copy_tensor_from_npu(out_addr, (m, n), a_np.dtype)
         return torch.from_numpy(result)
 
-    torch.library.impl("coralnpu::matmul", "privateuseone", matmul_pu1)
+    torch.library.impl("npu::matmul", "privateuseone", matmul_pu1)
 
     # ---- rms_norm ----
     torch.library.define(
-        "coralnpu::rms_norm",
+        "npu::rms_norm",
         "Tensor(Tensor, Tensor, float) -> Tensor",
     )
 
@@ -112,11 +112,11 @@ def _register_ops(runtime: CoralNPURuntime):
         result = runtime.copy_tensor_from_npu(out_addr, x_np.shape, x_np.dtype)
         return torch.from_numpy(result)
 
-    torch.library.impl("coralnpu::rms_norm", "privateuseone", rms_norm_pu1)
+    torch.library.impl("npu::rms_norm", "privateuseone", rms_norm_pu1)
 
     # ---- flash_attn ----
     torch.library.define(
-        "coralnpu::flash_attn",
+        "npu::flash_attn",
         "Tensor(Tensor, Tensor, Tensor, float) -> Tensor",
     )
 
@@ -134,7 +134,7 @@ def _register_ops(runtime: CoralNPURuntime):
         result = runtime.copy_tensor_from_npu(out_addr, q_np.shape, q_np.dtype)
         return torch.from_numpy(result)
 
-    torch.library.impl("coralnpu::flash_attn", "privateuseone", flash_attn_pu1)
+    torch.library.impl("npu::flash_attn", "privateuseone", flash_attn_pu1)
 
 
 # ============================================================================
@@ -157,20 +157,20 @@ def demo():
     b = torch.randn(64, 64)
 
     # matmul
-    c = torch.ops.coralnpu.matmul(a, b)
+    c = torch.ops.npu.matmul(a, b)
     print(f"matmul: {a.shape} @ {b.shape} → {c.shape}")
 
     # rms_norm
     x = torch.randn(32, 128)
     w = torch.ones(128)
-    y = torch.ops.coralnpu.rms_norm(x, w, 1e-6)
+    y = torch.ops.npu.rms_norm(x, w, 1e-6)
     print(f"rms_norm: {x.shape} → {y.shape}")
 
     # flash_attn
     q = torch.randn(2, 8, 16, 64)
     k = torch.randn(2, 8, 16, 64)
     v = torch.randn(2, 8, 16, 64)
-    o = torch.ops.coralnpu.flash_attn(q, k, v, 0.125)
+    o = torch.ops.npu.flash_attn(q, k, v, 0.125)
     print(f"flash_attn: {q.shape} → {o.shape}")
 
     print("\nPASSED")

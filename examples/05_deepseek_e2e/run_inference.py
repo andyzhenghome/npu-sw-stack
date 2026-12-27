@@ -1,5 +1,5 @@
 """
-端到端推理示例: DeepSeek 模型在 CoralNPU 上推理
+端到端推理示例: DeepSeek 模型在 NPU 上推理
 
 完整流程:
 输入文本 → tokenize → DeepSeek Model (NPU) → logits → argmax → 输出文本
@@ -154,7 +154,7 @@ def test_pipeline():
 
 if __name__ == "__main__":
     print("=" * 60)
-    print("DeepSeek E2E Inference on CoralNPU")
+    print("DeepSeek E2E Inference on NPU")
     print("=" * 60)
 
     test_correctness()

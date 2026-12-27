@@ -18,7 +18,7 @@
 
 ### 1.1 硬件不能直接跑模型
 
-你手里有一颗自研 NPU 芯片（比如 CoralNPU），它能执行 RISC-V 指令，有向量引擎和矩阵引擎。但你要跑的是 DeepSeek——一个几十 GB 参数的 Transformer 模型。
+你手里有一颗自研 NPU 芯片（比如 NPU），它能执行 RISC-V 指令，有向量引擎和矩阵引擎。但你要跑的是 DeepSeek——一个几十 GB 参数的 Transformer 模型。
 
 问题来了：
 
@@ -80,16 +80,16 @@ PyTorch 做两件事：
 
 PyTorch 内置了几百个算子（`torch.matmul`、`torch.softmax`...），每个算子都有一个"分发器"。分发器问："这个 tensor 在哪个设备上？在 CPU 上就用 CPU 实现，在 GPU 上就用 CUDA 实现。"
 
-**我们要做的**：注册一个新的设备类型，让 PyTorch 知道"还有一个叫 CoralNPU 的设备"，并告诉它每个算子在这个设备上怎么执行。
+**我们要做的**：注册一个新的设备类型，让 PyTorch 知道"还有一个叫 NPU 的设备"，并告诉它每个算子在这个设备上怎么执行。
 
 这就是 **privateuse1** 机制：
 
 ```python
 # 注册自定义后端
-torch._C._register_private_use1_backend("coralnpu")
+torch._C._register_private_use1_backend("npu")
 
 # 注册算子在 privateuseone 设备上的实现
-torch.library.impl("coralnpu::matmul", "privateuseone", my_matmul_fn)
+torch.library.impl("npu::matmul", "privateuseone", my_matmul_fn)
 ```
 
 注册后，`tensor.to("privateuseone")` 就能用，`torch.matmul` 自动走到你的实现。
@@ -115,10 +115,10 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, ...):
 
 **关键概念：Triton Backend**
 
-Triton 本身不生成硬件指令——它生成一个中间表示（IR），然后交给"后端"翻译。Triton 自带 CUDA 后端（生成 PTX 汇编），但我们要写自己的 **CoralNPU 后端**：
+Triton 本身不生成硬件指令——它生成一个中间表示（IR），然后交给"后端"翻译。Triton 自带 CUDA 后端（生成 PTX 汇编），但我们要写自己的 **NPU 后端**：
 
 ```python
-class CoralNPUTritonBackend:
+class NPUTritonBackend:
     def codegen(self, ir, kernel_name):
         # Triton IR → RISC-V 汇编
         asm = self._ir_to_asm(ir)
@@ -129,7 +129,7 @@ class CoralNPUTritonBackend:
 
 翻译规则很简单：
 
-| Triton DSL | CoralNPU 指令 | 含义 |
+| Triton DSL | NPU 指令 | 含义 |
 |-----------|-------------|------|
 | `tl.load(ptr)` | `vle32.v v0, (addr)` | 向量加载 |
 | `tl.dot(a, b)` | `zvt.macc vt0, mt0, mt1` | 矩阵乘加（VME 引擎） |
@@ -151,17 +151,17 @@ class CoralNPUTritonBackend:
 vLLM 原本只支持 NVIDIA GPU 和 CPU。它通过"平台"抽象来管理硬件：
 
 ```python
-class CoralNPUPlatform:
+class NPUPlatform:
     @staticmethod
     def get_device_name():
-        return "coralnpu"       # vLLM 问：这是什么设备？
+        return "npu"       # vLLM 问：这是什么设备？
 
     @staticmethod
     def get_device_total_memory():
         return 64 * 1024 * 1024  # vLLM 问：有多少内存给 KV Cache？
 
     def create_worker(self, ...):
-        return CoralNPUWorker(...)  # vLLM 问：给我一个执行单元
+        return NPUWorker(...)  # vLLM 问：给我一个执行单元
 ```
 
 注册后，vLLM 就知道怎么在你的 NPU 上跑推理了。
@@ -187,7 +187,7 @@ PyTorch 的 matmul 实现：         vLLM 的 Worker：              Triton 的 
 ### 3.2 Runtime 的接口
 
 ```python
-class CoralNPURuntime:
+class NPURuntime:
     # 内存管理
     def alloc_itcm(self, size): ...   # 指令内存（放代码）
     def alloc_dtcm(self, size): ...   # 数据内存（放激活值）
@@ -214,7 +214,7 @@ Triton 调:  load_kernel（编译后加载）                        （kernel �
 ### 3.3 单例模式保证共享
 
 ```python
-class CoralNPURuntime:
+class NPURuntime:
     _instance = None
 
     @classmethod
@@ -224,7 +224,7 @@ class CoralNPURuntime:
         return cls._instance
 ```
 
-无论 PyTorch、vLLM 还是 Triton 调 `CoralNPURuntime.instance()`，拿到的都是同一个对象。测试验证了这一点：
+无论 PyTorch、vLLM 还是 Triton 调 `NPURuntime.instance()`，拿到的都是同一个对象。测试验证了这一点：
 
 ```
 Test: Three Layers Share One Runtime
@@ -245,8 +245,8 @@ Test: Three Layers Share One Runtime
 
 ```
 vLLM Engine 收到请求
-  └→ 查 Platform Plugin: "CoralNPUPlatform"
-      └→ 创建 CoralNPUWorker
+  └→ 查 Platform Plugin: "NPUPlatform"
+      └→ 创建 NPUWorker
           └→ Worker.execute_model(input_ids)
 ```
 
@@ -256,15 +256,15 @@ vLLM Engine 收到请求
 model(input_ids)
   └→ embedding: token → vector
       └→ Layer 0:
-          ├→ RMSNorm          → torch.ops.coralnpu.rms_norm
+          ├→ RMSNorm          → torch.ops.npu.rms_norm
           │   └→ Runtime.copy_h2d()    ← 共享 Runtime
           │   └→ Runtime.launch_kernel()
           │   └→ Runtime.sync()
-          ├→ QKV Projection   → torch.ops.coralnpu.matmul
+          ├→ QKV Projection   → torch.ops.npu.matmul
           │   └→ Runtime.copy_h2d()
           │   └→ Runtime.launch_kernel()
           │   └→ Runtime.sync()
-          ├→ Flash Attention  → torch.ops.coralnpu.flash_attn
+          ├→ Flash Attention  → torch.ops.npu.flash_attn
           │   └→ Runtime.copy_h2d()
           │   └→ Runtime.launch_kernel()
           │   └→ Runtime.sync()
@@ -274,9 +274,9 @@ model(input_ids)
 **Step 3: Triton 编译（首次运行时）**
 
 ```
-torch.ops.coralnpu.matmul 被调用
+torch.ops.npu.matmul 被调用
   └→ Triton Kernel (matmul_kernel) 被触发
-      └→ Triton Backend (CoralNPUTritonBackend)
+      └→ Triton Backend (NPUTritonBackend)
           └→ codegen(): IR → RISC-V 汇编 → ELF
               └→ Runtime.load_kernel(elf)   ← 共享 Runtime
 ```
@@ -311,7 +311,7 @@ sim 模式:
   Runtime.copy_h2d() → 直接写内存字典
   Runtime.launch_kernel() → 同步执行
   Runtime.sync() → 直接返回
-  对接: coralnpu_v2_sim_pybind (Verilator 仿真器)
+  对接: npu_v2_sim_pybind (Verilator 仿真器)
 
 hw 模式:
   Runtime.copy_h2d() → 编程 DMA 描述符 + doorbell
@@ -323,8 +323,8 @@ hw 模式:
 **同一个 Runtime 类，通过 `mode` 参数切换**。sim 模式验证逻辑，hw 模式上真实硬件时只改一行：
 
 ```python
-runtime = CoralNPURuntime.instance(mode="sim")   # 仿真
-runtime = CoralNPURuntime.instance(mode="hw")    # 硬件
+runtime = NPURuntime.instance(mode="sim")   # 仿真
+runtime = NPURuntime.instance(mode="hw")    # 硬件
 ```
 
 ---
@@ -354,21 +354,21 @@ runtime = CoralNPURuntime.instance(mode="hw")    # 硬件
 | `tl.load/store/dot` | 理解 block 编程模型 | Triton 官方教程 |
 | `tl.program_id` 和 grid | 理解并行执行 | 同上 |
 | Triton Backend 接口 | 能实现 `hash/supports/codegen` | `examples/06_shared_runtime/triton_backend.py` |
-| IR → 汇编翻译 | 理解 `tl.dot → zvt.macc` 映射 | `coralnpu_backend.py` 中的翻译表 |
+| IR → 汇编翻译 | 理解 `tl.dot → zvt.macc` 映射 | `npu_backend.py` 中的翻译表 |
 
-**建议**：先跑 GPU 上的 Triton kernel（如果装了 Triton），再读 CoralNPU 后端的翻译逻辑。
+**建议**：先跑 GPU 上的 Triton kernel（如果装了 Triton），再读 NPU 后端的翻译逻辑。
 
 ### 6.3 芯片与底层
 
 | 知识点 | 学到什么程度 | 参考 |
 |--------|------------|------|
 | RISC-V 基础 | 知道 RV32I 是什么，有哪些指令 | RISC-V 规范（不需要全读） |
-| RVV 向量扩展 | 理解 `vle32.v`、`vfredsum.vs` 等指令 | CoralNPU `doc/overview.md` |
-| VME 矩阵扩展 | 理解 `zvt.macc` 做 GEMM | CoralNPU `doc/overview.md` |
-| 内存层次 | 理解 ITCM/DTCM/DDR 的区别 | CoralNPU `doc/integration_guide.md` |
+| RVV 向量扩展 | 理解 `vle32.v`、`vfredsum.vs` 等指令 | NPU `doc/overview.md` |
+| VME 矩阵扩展 | 理解 `zvt.macc` 做 GEMM | NPU `doc/overview.md` |
+| 内存层次 | 理解 ITCM/DTCM/DDR 的区别 | NPU `doc/integration_guide.md` |
 | PCIe 基础 | 理解 BAR、MMIO、DMA 概念 | `examples/03_pcie_backend/pcie_device.py` |
 
-**建议**：读 CoralNPU 仓库的 `doc/overview.md` 和 `doc/integration_guide.md`——这是理解硬件的入口。
+**建议**：读 NPU 仓库的 `doc/overview.md` 和 `doc/integration_guide.md`——这是理解硬件的入口。
 
 ### 6.4 编译器原理
 
@@ -376,7 +376,7 @@ runtime = CoralNPURuntime.instance(mode="hw")    # 硬件
 |--------|------------|------|
 | 中间表示（IR） | 理解"前端 → IR → 后端"架构 | 编译器入门教材 |
 | 汇编与链接 | 知道 `.s` → `.o` → `.elf` 流程 | `triton_backend.py` 的 `_asm_to_elf` |
-| 代码生成 | 理解 IR 节点 → 指令序列的翻译 | `coralnpu_backend.py` 的 `_translate` |
+| 代码生成 | 理解 IR 节点 → 指令序列的翻译 | `npu_backend.py` 的 `_translate` |
 | 寄存器分配 | 知道为什么需要 prologue/epilogue | `triton_backend.py` 的汇编模板 |
 
 **建议**：不需要系统学编译器，读懂 `triton_backend.py` 里 IR → 汇编的翻译逻辑就够了。
@@ -398,7 +398,7 @@ runtime = CoralNPURuntime.instance(mode="hw")    # 硬件
 
 | 知识点 | 学到什么程度 | 参考 |
 |--------|------------|------|
-| C/C++ 基础 | 能读懂 RVV intrinsic 代码 | CoralNPU `sw/opt/litert-micro/*.cc` |
+| C/C++ 基础 | 能读懂 RVV intrinsic 代码 | NPU `sw/opt/litert-micro/*.cc` |
 | Linux 驱动 | 理解 UIO/vfio-pci 映射 BAR | `pcie_device.py` 的 `_init_hw` |
 | mmap | 理解用户态访问硬件寄存器 | `pcie_device.py` 的 BAR 映射 |
 | DMA | 理解描述符环和 doorbell | `npu_memory.py` 的 `copy_h2d` |
@@ -412,7 +412,7 @@ runtime = CoralNPURuntime.instance(mode="hw")    # 硬件
 
 ```
 阶段 0 (1-2周): 环境
-├── 读 CoralNPU doc/overview.md（理解硬件）
+├── 读 NPU doc/overview.md（理解硬件）
 ├── 跑通 custom_add_op.py（理解 PyTorch 算子注册）
 └── 跑通 test_integration.py（验证环境）
 
@@ -425,19 +425,19 @@ runtime = CoralNPURuntime.instance(mode="hw")    # 硬件
 阶段 2 (3-4周): Triton 层
 ├── 学 Triton DSL（跑 GPU kernel）
 ├── 理解 Triton IR 结构
-├── 实现 CoralNPU Backend 的翻译逻辑
+├── 实现 NPU Backend 的翻译逻辑
 └── 跑通 triton_backend.py 的 IR→汇编翻译
 
 阶段 3 (2-3周): Runtime 层
 ├── 理解内存管理（ITCM/DTCM/DDR）
 ├── 实现 sim 模式的 copy/launch/sync
-├── 对接 coralnpu_v2_sim_pybind（如果可用）
-└── 跑通 coralnpu_runtime.py
+├── 对接 npu_v2_sim_pybind（如果可用）
+└── 跑通 npu_runtime.py
 
 阶段 4 (3-4周): vLLM 层
 ├── 理解 vLLM 架构（Engine/Scheduler/Worker）
-├── 实现 CoralNPUPlatform
-├── 实现 CoralNPUWorker
+├── 实现 NPUPlatform
+├── 实现 NPUWorker
 └── 跑通端到端推理
 
 阶段 5 (4-6周): DeepSeek 集成
@@ -454,7 +454,7 @@ runtime = CoralNPURuntime.instance(mode="hw")    # 硬件
 **Q: 我没有真实 NPU 硬件，能学吗？**
 能。sim 模式用仿真器验证逻辑，所有代码都能跑。硬件阶段再切换 `mode="hw"`。
 
-**Q: CoralNPU 仓库里的 Google 栈和这个栈是什么关系？**
+**Q: NPU 仓库里的 Google 栈和这个栈是什么关系？**
 Google 用 LiteRT Micro + 手写 RVV C++（适合 TinyML）。我们用 PyTorch + Triton（适合 LLM）。底层都是 RISC-V RVV 指令，只是上层抽象不同。
 
 **Q: 三层必须都实现吗？**
@@ -471,7 +471,7 @@ Google 用 LiteRT Micro + 手写 RVV C++（适合 TinyML）。我们用 PyTorch 
 
 | 文件 | 干什么 | 什么时候读 | 仓库路径 |
 |------|--------|-----------|---------|
-| `runtime/coralnpu_runtime.py` | 共享 Runtime 实现 | 阶段 3 | [runtime/](https://github.com/andyzhenghome/npu-sw-stack/tree/main/runtime) |
+| `runtime/npu_runtime.py` | 共享 Runtime 实现 | 阶段 3 | [runtime/](https://github.com/andyzhenghome/npu-sw-stack/tree/main/runtime) |
 | `examples/06_shared_runtime/pytorch_privateuse1.py` | PyTorch 适配 | 阶段 1 | [examples/06_shared_runtime/](https://github.com/andyzhenghome/npu-sw-stack/tree/main/examples/06_shared_runtime) |
 | `examples/06_shared_runtime/triton_backend.py` | Triton 适配 | 阶段 2 | 同上 |
 | `examples/06_shared_runtime/vllm_platform.py` | vLLM 适配 | 阶段 4 | 同上 |
