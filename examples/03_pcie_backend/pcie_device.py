@@ -32,18 +32,17 @@ class PCIeDevice:
     └──────────┴──────────┴──────────────┴──────────────┘
     """
 
-    # CSR 寄存器偏移 (BAR0) — 前端 RISC-V + 后端 CP
+    # CSR 寄存器偏移 (BAR0) — NVIDIA 架构对齐
     RESET_CONTROL  = 0x00  # R/W: bit0=RESET, bit1=CLOCK_GATE
-    # 前端 RISC-V (取包 + 预处理)
-    FE_DOORBELL    = 0x10  # W: 写 packet_id → 前端检测到新命令包
-    FE_STATUS      = 0x14  # R: 前端状态 (idle/busy/fault)
-    # 后端 CP (dispatch 到执行引擎)
-    CP_INIT        = 0x18  # W: 写 0x1 → 初始化 CP
-    CP_DOORBELL    = 0x20  # W: CP doorbell (批量提交时用)
-    CP_STATUS      = 0x24  # R: CP 状态 (idle/busy/fault)
-    # DMA (数据搬运)
-    DMA_DOORBELL   = 0x30  # W: 触发 DMA
-    DMA_STATUS    = 0x34  # R: DMA 状态
+    # Doorbell (NVIDIA: MMIO write → 通知 GSP)
+    DOORBELL       = 0x10  # W: 写 put_ptr → 通知 GSP 有新命令
+    # GSP 状态 (前端)
+    GSP_STATUS     = 0x14  # R: GSP 状态 (idle/busy/fault)
+    GSP_INIT       = 0x18  # W: 写 0x1 → 初始化 GSP
+    # Semaphore (NVIDIA: 引擎完成 → 写 semaphore → Host 轮询)
+    SEMAPHORE_BASE = 0x20  # R: semaphore 基地址
+    # 引擎状态
+    ENGINE_STATUS  = 0x28  # R: bit0=Compute, bit1=Copy, bit2=Mgmt
 
     def __init__(self, bdf: str = "0000:01:00.0", mode: str = "sim"):
         """
@@ -204,52 +203,51 @@ class PCIeDevice:
         self.write_bar0(self.RESET_CONTROL, 0x0)  # RESET=0, CLOCK_GATE=0
 
     def set_pc_start(self, addr: int):
-        """设置启动地址 (兼容接口, CP 架构下由命令包处理)"""
+        """设置启动地址 (兼容接口, NVIDIA 架构下由 push buffer 处理)"""
         pass
 
     def wait_halted(self, timeout_ms: int = 10000) -> bool:
-        """等待 CP 空闲 (兼容接口)"""
-        return self.wait_cp_idle(timeout_ms)
+        """等待 GSP 空闲 (兼容接口)"""
+        return self.wait_gsp_idle(timeout_ms)
 
     def check_fault(self) -> bool:
-        """检查 CP fault"""
-        return bool(self.read_bar0(self.CP_STATUS) & 0x2)
+        """检查 GSP fault"""
+        return bool(self.read_bar0(self.GSP_STATUS) & 0x2)
 
-    # ---- 前端 RISC-V 接口 (取包 + 预处理) ----
+    # ---- GSP 接口 (NVIDIA: GPU System Processor = RISC-V 前端) ----
 
-    def notify_front_end(self, packet_id: int):
-        """通知前端 RISC-V 有新命令包 (写 FE doorbell)"""
-        self.write_bar0(self.FE_DOORBELL, packet_id)
+    def notify_gsp(self, put_ptr: int):
+        """写 doorbell → 通知 GSP 有新命令 (NVIDIA: MMIO write advances put ptr)"""
+        self.write_bar0(self.DOORBELL, put_ptr)
 
-    def wait_front_end_idle(self, timeout_ms: int = 10000) -> bool:
-        """等待前端 RISC-V 空闲 (所有包已取走)"""
+    def wait_gsp_idle(self, timeout_ms: int = 10000) -> bool:
+        """等待 GSP 空闲 (所有命令已取走)"""
         deadline = time.time() + timeout_ms / 1000.0
         while time.time() < deadline:
-            status = self.read_bar0(self.FE_STATUS)
-            if status & 0x1:  # FE idle
+            status = self.read_bar0(self.GSP_STATUS)
+            if status & 0x1:  # GSP idle
                 return True
             time.sleep(0.0001)
         return False
 
-    # ---- 后端 CP 接口 (dispatch) ----
+    def init_gsp(self):
+        """初始化 GSP (NVIDIA: GSP boot + firmware load)"""
+        self.write_bar0(self.GSP_INIT, 0x1)
 
-    def init_cp(self):
-        """初始化后端 CP"""
-        self.write_bar0(self.CP_INIT, 0x1)
+    # ---- 引擎状态 (NVIDIA: Compute/Copy/Mgmt Engine) ----
 
-    def notify_cp(self, packet_id: int):
-        """通知 CP (批量提交时用)"""
-        self.write_bar0(self.CP_DOORBELL, packet_id)
+    def get_engine_status(self) -> int:
+        """查询引擎状态: bit0=Compute, bit1=Copy, bit2=Mgmt"""
+        return self.read_bar0(self.ENGINE_STATUS)
 
-    def wait_cp_idle(self, timeout_ms: int = 10000) -> bool:
-        """等待 CP 空闲 (所有命令完成)"""
-        deadline = time.time() + timeout_ms / 1000.0
-        while time.time() < deadline:
-            status = self.read_bar0(self.CP_STATUS)
-            if status & 0x1:  # CP idle
-                return True
-            time.sleep(0.0001)
-        return False
+    def is_compute_busy(self) -> bool:
+        return bool(self.get_engine_status() & 0x1)
+
+    def is_copy_busy(self) -> bool:
+        return bool(self.get_engine_status() & 0x2)
+
+    def is_mgmt_busy(self) -> bool:
+        return bool(self.get_engine_status() & 0x4)
 
     # ---- DMA 接口 ----
 
@@ -270,15 +268,14 @@ class PCIeDevice:
                          src_addr, dst_addr, length, flags)
 
     def ring_doorbell(self):
-        """触发 DMA"""
-        self.write_bar0(self.DMA_DOORBELL, 0x1)
+        """触发 DMA (NVIDIA: Copy Engine doorbell)"""
+        self.write_bar0(self.DOORBELL, 0x1)
 
     def wait_dma(self, timeout_ms: int = 5000) -> bool:
-        """等待 DMA 完成"""
+        """等待 DMA 完成 (NVIDIA: 轮询 engine status)"""
         deadline = time.time() + timeout_ms / 1000.0
         while time.time() < deadline:
-            status = self.read_bar0(self.DMA_STATUS)
-            if status & 0x1:  # DMA done
+            if not self.is_copy_busy():  # Copy Engine idle
                 return True
             time.sleep(0.0001)
         return False

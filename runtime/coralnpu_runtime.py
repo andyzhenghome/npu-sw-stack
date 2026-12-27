@@ -1,9 +1,9 @@
 """
-CoralNPU 统一运行时 (Shared Runtime) — Command Processor 架构
+CoralNPU 统一运行时 (Shared Runtime) — NVIDIA 架构对齐
 
 三层框架 (PyTorch / vLLM / Triton) 共享的唯一 runtime 实现。
 
-架构 (NVIDIA/AMD 风格: 前端 RISC-V + 后端 CP):
+NVIDIA GPU 架构 (Ampere/Hopper):
 ┌──────────────────────────────────────────────────────────────────────┐
 │  Host (x86)                                                          │
 │  ┌────────────┐  ┌────────────┐  ┌────────────┐                     │
@@ -13,47 +13,47 @@ CoralNPU 统一运行时 (Shared Runtime) — Command Processor 架构
 │        └───────────────┼───────────────┘                             │
 │                        ▼                                            │
 │  ┌──────────────────────────────────────────────────────────────┐   │
-│  │ CoralNPURuntime                                              │   │
-│  │  1. 构建命令包 (Command Packet)                              │   │
-│  │  2. DMA 写入 SoC LPDDR                                       │   │
-│  │  3. 写 doorbell → 前端 RISC-V                                │   │
-│  │  4. 轮询 LPDDR → 等待 CP 完成                                │   │
+│  │ CoralNPURuntime (NVIDIA-style)                                │   │
+│  │  1. 构建 push buffer (线性命令流)                             │   │
+│  │  2. DMA → LPDDR push buffer 区域                             │   │
+│  │  3. 写 doorbell → 推进 put pointer                           │   │
+│  │  4. 轮询 semaphore → 等引擎完成                              │   │
 │  └──────────────────────────────────────────────────────────────┘   │
-│                        │ PCIe DMA                                   │
+│                        │ PCIe DMA                                    │
 └────────────────────────┼────────────────────────────────────────────┘
                          ▼
 ┌──────────────────────────────────────────────────────────────────────┐
-│  SoC (RISC-V Front-End + Command Processor Back-End)                │
+│  SoC (NVIDIA GPU 风格)                                              │
 │                                                                       │
 │  ┌──────────────────────────────────────────────────────────────┐   │
 │  │ LPDDR                                                        │   │
-│  │ ┌──────────────────┐  ┌──────────────────────────────────┐  │   │
-│  │ │ 命令包队列        │  │ 数据缓冲区                        │  │   │
-│  │ │ [pkt0][pkt1]...  │  │ [weights][acts]...               │  │   │
-│  │ └────────┬─────────┘  └──────────────┬───────────────────┘  │   │
-│  └─────────┼─────────────────────────────┼──────────────────────┘   │
-│            │ 前端 RISC-V 取包             │                          │
-│            ▼                             │                          │
-│  ┌──────────────────────────────────────────────────────────────┐   │
-│  │ Front-End: RISC-V (取包 + 预处理)                           │   │
-│  │  - 从 LPDDR 取命令包                                        │   │
-│  │  - 解析命令类型, 校验合法性                                   │   │
-│  │  - 填充 CP 内部队列                                          │   │
-│  │  - 写回 status (PENDING → BUSY)                              │   │
-│  └──────────────────────┬─────────────────────────────────────┘   │
+│  │ ┌────────────────────────┐  ┌────────────────────────────┐  │   │
+│  │ │ Push Buffer (命令流)    │  │ 数据缓冲区                  │  │   │
+│  │ │ [cmd][cmd][cmd]...     │  │ [weights][acts][sem]...   │  │   │
+│  │ │ put_ptr →               │  │                            │  │   │
+│  │ └───────────┬────────────┘  └──────────────┬─────────────┘  │   │
+│  └─────────────┼────────────────────────────────┼───────────────┘   │
+│                │                                  │                   │
+│  ┌─────────────▼────────────────────────────────────────────────┐  │
+│  │ GSP (GPU System Processor) = RISC-V 前端                    │  │
+│  │  - doorbell 中断 → 检测 put_ptr 前进                        │  │
+│  │  - 从 push buffer 取命令 (get_ptr 前进)                      │  │
+│  │  - 解析命令 → 填入命令处理器队列                             │  │
+│  │  - 写 semaphore (引擎完成时)                                  │  │
+│  └──────────────────────┬─────────────────────────────────────┘  │
 │                         ▼                                           │
-│  ┌──────────────────────────────────────────────────────────────┐   │
-│  │ Back-End: Command Processor (CP)                             │   │
-│  │  - 从内部队列取命令                                          │   │
-│  │  - dispatch 到执行引擎                                       │   │
-│  │  - 完成 → 写回 status (DONE) → 通知 Host                     │   │
-│  └───┬──────────────┬──────────────┬──────────────────────────┘   │
+│  ┌──────────────────────────────────────────────────────────────┐  │
+│  │ Command Processor (CP) — 后端 dispatch                        │  │
+│  │  - 从队列取命令 → dispatch 到引擎                            │  │
+│  │  - 引擎完成 → 写 semaphore → 通知 Host                       │  │
+│  └───┬──────────────┬──────────────┬──────────────────────────┘  │
 │      │              │              │                               │
 │      ▼              ▼              ▼                               │
 │  ┌────────┐  ┌──────────┐  ┌──────────┐                           │
-│  │  NPU   │  │ 片上 DMA  │  │ 片上 MCU  │                           │
-│  │ GEMM/  │  │ 数据搬运  │  │ 可信计算  │                           │
-│  │ RVV/VME│  │ LPDDR↔DTCM│  │ 管理     │                           │
+│  │Compute │  │  Copy     │  │Management│                           │
+│  │Engine  │  │  Engine   │  │Engine    │                           │
+│  │(NPU    │  │ (DMA)    │  │(MCU)     │                           │
+│  │VME/RVV)│  │          │  │          │                           │
 │  └────────┘  └──────────┘  └──────────┘                           │
 └──────────────────────────────────────────────────────────────────────┘
 """
@@ -71,129 +71,134 @@ logger = logging.getLogger("CoralNPURuntime")
 
 
 # ============================================================================
-# 命令包格式 (Command Packet)
+# NVIDIA 命令格式 (Push Buffer 中的命令)
 # ============================================================================
 
-# 命令类型 (CP dispatch 到不同执行引擎)
-CMD_GEMM       = 0x01   # → NPU (VME 矩阵引擎)
-CMD_DMA        = 0x02   # → 片上 DMA (数据搬运)
-CMD_MCU_TASK   = 0x03   # → 片上 MCU (可信计算管理)
-CMD_RVV_OP     = 0x04   # → NPU (RVV 向量引擎)
-CMD_FENCE      = 0x05   # → CP (同步屏障)
-CMD_MEMCPY     = 0x06   # → 片上 DMA (内存拷贝)
+# 引擎类型 (NVIDIA: Graphics / Compute / Copy / Video)
+ENGINE_COMPUTE = 0x01   # NPU (VME + RVV)
+ENGINE_COPY    = 0x02   # 片上 DMA
+ENGINE_MGMT    = 0x03   # MCU (管理)
+ENGENCE_VIDEO  = 0x04   # 视频引擎
 
-# 命令包状态 (写回 LPDDR, Host 轮询)
-ST_PENDING = 0x00   # 前端已入队, CP 未处理
-ST_QUEUED  = 0x01   # CP 已取, 执行中
-ST_DONE    = 0x02   # CP 已完成
-ST_FAULT   = 0x03   # 出错
+# 操作码 (NVIDIA 风格: 每条命令 8 bytes, 紧凑格式)
+OP_GEMM       = 0x01   # Compute: C = A × B
+OP_RVV_OP     = 0x02   # Compute: 向量运算
+OP_MEMCPY     = 0x03   # Copy: 内存拷贝
+OP_MCU_TASK   = 0x04   # Mgmt: 可信计算任务
+OP_FENCE      = 0x05   # 同步屏障
+OP_SEM_SIGNAL  = 0x06   # Semaphore: 信号量
+OP_SEM_WAIT    = 0x07   # Semaphore: 等待信号量
 
 
-class CommandPacket:
+class NPUCommand:
     """
-    命令包格式 (64 bytes, 写入 SoC LPDDR):
+    NVIDIA 风格命令 (8 bytes, Push Buffer 中的线性命令流)。
 
-    ┌─────────────────────────────────────────────────────────────┐
-    │  Header (16 bytes)                                         │
-    │  ├── packet_id:  u32  (自增 ID, Host 用于 poll)           │
-    │  ├── cmd_type:   u8   (GEMM/DMA/MCU_TASK/...)            │
-    │  ├── status:     u8   (PENDING/QUEUED/DONE/FAULT)         │
-    │  ├── priority:   u8   (0=normal, 1=high)                  │
-    │  ├── reserve:    u16                                     │
-    │  ├── seq:        u32  (序列号)                            │
-    │  └── flags:      u32  (bit0=needs_reply, ...)             │
-    │                                                             │
-    │  Parameters (32 bytes, 命令相关)                           │
-    │  ├── [0:3]  param0: 目的地址 / src_addr                   │
-    │  ├── [4:7]  param1: 源地址   / dst_addr                   │
-    │  ├── [8:11] param2: 长度     / M 维度                     │
-    │  ├── [12:15]param3:          / N 维度                     │
-    │  ├── [16:19]param4:          / K 维度                     │
-    │  ├── [20:23]param5: kernel入口地址                        │
-    │  ├── [24:27]param6: 数据指针0 (LPDDR)                     │
-    │  └── [28:31]param7: 数据指针1 (LPDDR)                     │
-    │                                                             │
-    │  Trailer (16 bytes)                                        │
-    │  ├── data_ptrs[0..3]: u32 × 4  (输入/输出数据地址)        │
-    │  └── reserved: u32 × 0                                    │
-    └─────────────────────────────────────────────────────────────┘
+    ┌──────────────────────────────────────────────────────────┐
+    │  8-byte 命令格式 (NVIDIA 风格紧凑格式)                    │
+    │  ┌────────────────────────────────────────────────────┐  │
+    │  │  op:       u8  (操作码)                           │  │
+    │  │  engine:   u8  (Compute/Copy/Mgmt)                │  │
+    │  │  param0:   u16 (参数0: 地址低16位或维度)            │  │
+    │  │  param1:   u16 (参数1: 地址高16位或维度)            │  │
+    │  │  param2:   u16 (参数2: 地址低16位或长度)            │  │
+    │  │  param3:   u16 (参数3: 地址高16位或长度)            │  │
+    │  └────────────────────────────────────────────────────┘  │
+    │                                                          │
+    │  地址编码: 32-bit 地址 = param1:param0 (高:低)          │
+    │  维度编码: M/N/K 直接用 param0/param1/param2             │
+    └──────────────────────────────────────────────────────────┘
     """
 
-    SIZE = 64
-    HEADER_SIZE = 16
-    PARAM_SIZE = 32
-    TRAILER_SIZE = 16
+    SIZE = 8
 
-    def __init__(self, packet_id: int = 0, cmd_type: int = CMD_GEMM):
-        self.packet_id = packet_id
-        self.cmd_type = cmd_type
-        self.status = ST_PENDING
-        self.priority = 0
-        self.seq = 0
-        self.flags = 0
-
-        self.params: Dict[str, int] = {}
-        self.data_ptrs: List[int] = []
+    def __init__(self, op: int = OP_GEMM, engine: int = ENGINE_COMPUTE):
+        self.op = op
+        self.engine = engine
+        self.param0 = 0  # u16
+        self.param1 = 0  # u16
+        self.param2 = 0  # u16
+        self.param3 = 0  # u16
 
     def pack(self) -> bytes:
-        buf = bytearray(self.SIZE)
-        struct.pack_into("<IBBHI", buf, 0,
-                         self.packet_id, self.cmd_type, self.status,
-                         self.priority, self.seq)
-        struct.pack_into("<I", buf, 12, self.flags)
-
-        param_keys = sorted(self.params.keys())
-        for i, key in enumerate(param_keys):
-            offset = self.HEADER_SIZE + i * 4
-            if offset + 4 <= self.HEADER_SIZE + self.PARAM_SIZE:
-                struct.pack_into("<I", buf, offset, self.params[key])
-
-        for i, ptr in enumerate(self.data_ptrs):
-            offset = self.HEADER_SIZE + self.PARAM_SIZE + i * 4
-            if offset + 4 <= self.SIZE:
-                struct.pack_into("<I", buf, offset, ptr)
-
-        return bytes(buf)
+        """打包为 8-byte 命令"""
+        return struct.pack("<BBHHHH",
+                           self.op, self.engine,
+                           self.param0, self.param1,
+                           self.param2, self.param3)
 
     @classmethod
-    def unpack(cls, data: bytes) -> "CommandPacket":
-        pkt = cls()
-        pkt.packet_id, pkt.cmd_type, pkt.status, pkt.priority, pkt.seq = \
-            struct.unpack_from("<IBBHI", data, 0)
-        pkt.flags = struct.unpack_from("<I", data, 12)[0]
+    def unpack(cls, data: bytes) -> "NPUCommand":
+        cmd = cls()
+        cmd.op, cmd.engine, cmd.param0, cmd.param1, cmd.param2, cmd.param3 = \
+            struct.unpack("<BBHHHH", data[:cls.SIZE])
+        return cmd
 
-        for i in range(8):
-            offset = cls.HEADER_SIZE + i * 4
-            if offset + 4 <= cls.HEADER_SIZE + cls.PARAM_SIZE:
-                pkt.params[f"param{i}"] = struct.unpack_from("<I", data, offset)[0]
+    def set_addr(self, index: int, addr: int):
+        """设置地址 (32-bit → param1:param0)"""
+        if index == 0:
+            self.param0 = addr & 0xFFFF
+            self.param1 = (addr >> 16) & 0xFFFF
+        elif index == 1:
+            self.param2 = addr & 0xFFFF
+            self.param3 = (addr >> 16) & 0xFFFF
 
-        for i in range(4):
-            offset = cls.HEADER_SIZE + cls.PARAM_SIZE + i * 4
-            if offset + 4 <= cls.SIZE:
-                pkt.data_ptrs.append(struct.unpack_from("<I", data, offset)[0])
-
-        return pkt
+    def get_addr(self, index: int) -> int:
+        """获取地址"""
+        if index == 0:
+            return self.param1 << 16 | self.param0
+        elif index == 1:
+            return self.param3 << 16 | self.param2
 
     def __repr__(self):
-        return (f"Packet(id={self.packet_id}, type=0x{self.cmd_type:02X}, "
-                f"status={self.status})")
+        return f"Cmd(op=0x{self.op:02X}, engine={self.engine}, " \
+               f"p0={self.param0}, p1={self.param1}, p2={self.param2}, p3={self.param3})"
 
 
 # ============================================================================
-# CoralNPU Runtime
+# Semaphore (NVIDIA 风格: GPU 写 semaphore → Host 轮询)
+# ============================================================================
+
+class Semaphore:
+    """
+    NVIDIA 信号量 (semaphore)。
+
+    引擎完成时写 semaphore 值 → Host 轮询 semaphore 内存地址。
+    """
+    def __init__(self, addr: int, value: int = 0):
+        self.addr = addr   # LPDDR 中的 semaphore 地址
+        self.value = value # 当前值
+
+    def signal(self, increment: int = 1):
+        """引擎写 semaphore (GPU → LPDDR)"""
+        self.value += increment
+
+    def wait(self, expected: int, timeout_ms: int = 10000) -> bool:
+        """Host 轮询 semaphore (Host → LPDDR)"""
+        import time
+        deadline = time.time() + timeout_ms / 1000.0
+        while time.time() < deadline:
+            if self.value >= expected:
+                return True
+            time.sleep(0.0001)
+        return False
+
+
+# ============================================================================
+# CoralNPU Runtime — NVIDIA 架构对齐
 # ============================================================================
 
 class CoralNPURuntime:
     """
-    CoralNPU 统一运行时 — Command Processor 架构。
+    CoralNPU 统一运行时 — NVIDIA GPU 架构对齐。
 
-    NVIDIA/AMD 风格: 前端 RISC-V 取包+预处理, 后端 CP dispatch。
-
-    职责 (唯一实现, 三层共享):
-    1. 命令包构建: 高层算子 → CommandPacket
-    2. 命令包提交: DMA 写入 SoC LPDDR + doorbell
-    3. 完成等待: 轮询 LPDDR 命令包 status
-    4. 数据搬运: Host ↔ LPDDR (通过 PCIe DMA)
+    NVIDIA 关键机制:
+    1. Push Buffer: 线性命令流 (不是离散命令包)
+    2. Put/Get Pointer: Host 写 put_ptr, GPU 读 get_ptr
+    3. Doorbell: MMIO 写 → 通知 GSP 有新命令
+    4. GSP: RISC-V 前端, 取命令 → 填命令处理器队列
+    5. Semaphore: 引擎完成 → 写 semaphore → Host 轮询
+    6. Engine: Compute(NPU) / Copy(DMA) / Mgmt(MCU)
 
     模式:
     - "sim":  纯 Python 仿真
@@ -202,7 +207,6 @@ class CoralNPURuntime:
     """
 
     _instance = None
-    _packet_id_counter = 0
 
     @classmethod
     def instance(cls, mode: str = "sim") -> "CoralNPURuntime":
@@ -214,19 +218,26 @@ class CoralNPURuntime:
         self.mode = mode
         self.bdf = bdf
 
-        # SoC 内存布局 (LPDDR)
+        # LPDDR 布局 (NVIDIA: push buffer 在 VRAM 低地址)
         self.lpddr_base = 0x00000000
         self.lpddr_size = 256 * 1024 * 1024  # 256 MB
 
-        # 命令包队列区域 (LPDDR 低地址) — 前端 RISC-V 从这里取包
-        self.cmd_queue_base = self.lpddr_base
-        self.cmd_queue_size = 64 * 1024  # 64 KB (1024 个包)
+        # Push Buffer 区域 (LPDDR 低地址, 命令流)
+        self.push_buffer_base = self.lpddr_base
+        self.push_buffer_size = 64 * 1024  # 64 KB
+
+        # Put pointer (Host 写: 命令写到哪了)
+        self.put_ptr = self.push_buffer_base
+        # Get pointer (GSP 读: 取到哪了, 前端维护)
+
+        # Semaphore 区域 (LPDDR 命令流之后)
+        self.semaphore_base = self.push_buffer_base + self.push_buffer_size
+        self.semaphore_size = 4 * 1024  # 4 KB (1024 个 semaphore)
 
         # 数据缓冲区 (LPDDR 高地址)
-        self.data_base = self.cmd_queue_base + self.cmd_queue_size
-        self.data_size = self.lpddr_size - self.cmd_queue_size
+        self.data_base = self.semaphore_base + self.semaphore_size
+        self.data_size = self.lpddr_size - (self.data_base - self.lpddr_base)
 
-        self._cmd_queue_ptr = self.cmd_queue_base
         self._data_ptr = self.data_base
 
         # 仿真内存
@@ -238,7 +249,8 @@ class CoralNPURuntime:
             self._init_pcie()
 
         logger.info(f"CoralNPURuntime[{mode}]: LPDDR={self.lpddr_size}B, "
-                     f"cmd_queue={self.cmd_queue_size}B, data={self.data_size}B")
+                     f"push_buffer={self.push_buffer_size}B, "
+                     f"semaphore={self.semaphore_size}B, data={self.data_size}B")
 
     # ================================================================
     # 初始化
@@ -251,147 +263,192 @@ class CoralNPURuntime:
         logger.info(f"PCIe device initialized (mode={pcie_mode})")
 
     def init_device(self):
-        """初始化 SoC: 前端 RISC-V + 后端 CP"""
+        """初始化 SoC (NVIDIA: GSP + CP + Engines)"""
         if self.mode in ("qemu", "hw"):
-            self._pcie.write_bar0(0x18, 0x1)  # CP_INIT
-        logger.info("SoC initialized (RISC-V front-end + CP back-end)")
+            self._pcie.write_bar0(0x18, 0x1)  # GSP_INIT
+        logger.info("SoC initialized (GSP front-end + CP + Engines)")
 
     # ================================================================
-    # 命令包提交 (核心接口)
+    # Push Buffer 提交 (NVIDIA 核心机制)
     # ================================================================
 
-    def _alloc_packet_id(self) -> int:
-        CoralNPURuntime._packet_id_counter += 1
-        return CoralNPURuntime._packet_id_counter
-
-    def submit_packet(self, packet: CommandPacket) -> int:
+    def push_command(self, cmd: NPUCommand):
         """
-        提交命令包到 SoC LPDDR。
+        提交命令到 push buffer (NVIDIA 风格)。
 
-        流程 (NVIDIA/AMD 风格):
-        1. DMA: 命令包 → LPDDR cmd_queue
-        2. 写 doorbell → 前端 RISC-V 检测到新包
-        3. RISC-V 取包 → 解析 → 填充 CP 内部队列
-        4. CP dispatch → NPU/DMA/MCU
-        5. CP 写回 status → Host 轮询
+        流程:
+        1. 写入命令到 push buffer (put_ptr 前进)
+        2. 写 doorbell → 通知 GSP 有新命令
 
-        Returns:
-            packet_id
+        Host 只管写 push buffer + 推 doorbell, 不等完成。
         """
-        packet_id = packet.packet_id or self._alloc_packet_id()
-        packet.packet_id = packet_id
+        if self.put_ptr + NPUCommand.SIZE > \
+                self.push_buffer_base + self.push_buffer_size:
+            raise MemoryError("Push buffer full")
 
-        # 1. 分配 LPDDR 地址
-        pkt_addr = self._cmd_queue_ptr
-        self._cmd_queue_ptr += CommandPacket.SIZE
-        if self._cmd_queue_ptr > self.cmd_queue_base + self.cmd_queue_size:
-            raise MemoryError("Command queue full")
+        # 1. 写入命令 (put_ptr 前进)
+        self._write_lpddr(self.put_ptr, cmd.pack())
+        self.put_ptr += NPUCommand.SIZE
 
-        # 2. DMA: Host → LPDDR
-        self._write_lpddr(pkt_addr, packet.pack())
-
-        # 3. 写 doorbell → 前端 RISC-V
+        # 2. 写 doorbell → 通知 GSP (NVIDIA: MMIO write advances put pointer)
         if self.mode in ("qemu", "hw"):
-            self._pcie.write_bar0(0x10, packet_id)  # FE doorbell
+            self._pcie.write_bar0(0x10, self.put_ptr)  # DOORBELL: put_ptr
 
-        logger.info(f"Packet submitted: id={packet_id}, "
-                     f"type=0x{packet.cmd_type:02X}, addr=0x{pkt_addr:X}")
-        return packet_id
+        logger.debug(f"Pushed command: {cmd}, put_ptr=0x{self.put_ptr:X}")
 
-    def poll_packet(self, packet_id: int) -> int:
+    def push_commands(self, cmds: List[NPUCommand]):
+        """批量提交命令 (NVIDIA: 连续写入 push buffer, 最后一次 doorbell)"""
+        for cmd in cmds:
+            self.push_command(cmd)
+        # doorbell 已在最后一条 push_command 中触发
+
+    # ================================================================
+    # Semaphore (NVIDIA 完成通知机制)
+    # ================================================================
+
+    def alloc_semaphore(self) -> Semaphore:
+        """分配 semaphore (NVIDIA: 每个任务一个 semaphore)"""
+        addr = self.semaphore_base + \
+            (self._data_ptr - self.data_base) % self.semaphore_size
+        sem = Semaphore(addr, 0)
+        return sem
+
+    def wait_semaphore(self, sem: Semaphore, timeout_ms: int = 10000) -> bool:
         """
-        轮询命令包状态 (Host 读 LPDDR)。
+        等待 semaphore (NVIDIA: Host 轮询 semaphore 内存)。
 
-        状态流转:
-        PENDING → (RISC-V 取包) → QUEUED → (CP dispatch) → DONE/FAULT
-
-        Returns:
-            ST_DONE / ST_FAULT / ST_QUEUED / ST_PENDING
+        引擎完成时写 semaphore → Host 轮询到值变化 → 继续。
         """
-        pkt_addr = self.cmd_queue_base + (packet_id - 1) * CommandPacket.SIZE
-
         if self.mode == "sim":
-            data = self._sim_memory[pkt_addr:pkt_addr + CommandPacket.SIZE]
-            return CommandPacket.unpack(data).status
+            return sem.wait(1, timeout_ms)
         else:
-            data = self._read_lpddr(pkt_addr, CommandPacket.SIZE)
-            return CommandPacket.unpack(data).status
+            # qemu/hw: DMA 读 semaphore 内存
+            import time
+            deadline = time.time() + timeout_ms / 1000.0
+            while time.time() < deadline:
+                data = self._read_lpddr(sem.addr, 4)
+                value = struct.unpack("<I", data)[0]
+                if value >= 1:
+                    return True
+                time.sleep(0.0001)
+            return False
 
-    def wait_packet(self, packet_id: int, timeout_ms: int = 10000) -> bool:
-        """等待命令包完成 (轮询 LPDDR status)"""
-        import time
-        deadline = time.time() + timeout_ms / 1000.0
-        while time.time() < deadline:
-            status = self.poll_packet(packet_id)
-            if status == ST_DONE:
-                return True
-            if status == ST_FAULT:
-                raise RuntimeError(f"Packet {packet_id} faulted")
-            time.sleep(0.0001)
-        raise TimeoutError(f"Packet {packet_id} timeout")
+    def signal_semaphore(self, sem: Semaphore):
+        """Host 写 semaphore (用于同步)"""
+        if self.mode == "sim":
+            sem.signal(1)
+        else:
+            self._write_lpddr(sem.addr, struct.pack("<I", 1))
 
     # ================================================================
-    # 高层算子接口 (三层共享)
+    # 高层算子接口 (NVIDIA: 命令写入 push buffer + semaphore 等待)
     # ================================================================
 
     def gemm(self, a, b):
-        """GEMM: C = A × B → CP dispatch 到 NPU (VME)"""
+        """
+        GEMM: C = A × B (NVIDIA: Compute Engine)
+
+        流程:
+        1. DMA: A, B → LPDDR data
+        2. 写 OP_GEMM 命令到 push buffer
+        3. doorbell → GSP 取命令 → CP dispatch → Compute Engine
+        4. 引擎完成 → 写 semaphore
+        5. Host 轮询 semaphore → 完成
+        """
         m, k = a.shape
         k2, n = b.shape
         assert k == k2
 
+        # 1. DMA: A, B → LPDDR
         a_addr = self._copy_to_lpddr(a)
         b_addr = self._copy_to_lpddr(b)
         c_addr = self._alloc_data(m * n * a.itemsize)
 
-        pkt = CommandPacket(cmd_type=CMD_GEMM)
-        pkt.params["param0"] = a_addr
-        pkt.params["param1"] = b_addr
-        pkt.params["param2"] = c_addr
-        pkt.params["param3"] = m
-        pkt.params["param4"] = n
-        pkt.params["param5"] = k
-        pkt.flags = 1
+        # 2. 分配 semaphore
+        sem = self.alloc_semaphore()
 
-        pkt_id = self.submit_packet(pkt)
-        self.wait_packet(pkt_id)
+        # 3. 写命令 (NVIDIA: 紧凑 8-byte 命令)
+        cmd = NPUCommand(op=OP_GEMM, engine=ENGINE_COMPUTE)
+        cmd.set_addr(0, a_addr)   # param0 = A 地址
+        cmd.set_addr(1, b_addr)   # param1 = B 地址
+        # param2/param3: C 地址 (用 param2:param3 编码)
+        cmd.param2 = c_addr & 0xFFFF
+        cmd.param3 = (c_addr >> 16) & 0xFFFF
+        # M/N/K 用 param0/param1/param2 的低字节 (简化)
+        cmd.param0 = m & 0xFFFF
+        cmd.param1 = n & 0xFFFF
+
+        self.push_command(cmd)
+
+        # 4. 等待 semaphore (NVIDIA: Host 轮询 semaphore)
+        self.wait_semaphore(sem)
+
+        # 5. DMA: C → Host
         return self._copy_from_lpddr(c_addr, (m, n), a.dtype)
 
-    def dma_copy(self, src_addr: int, dst_addr: int, length: int) -> int:
-        """片上 DMA 拷贝 → CP dispatch 到片上 DMA"""
-        pkt = CommandPacket(cmd_type=CMD_DMA)
-        pkt.params["param0"] = src_addr
-        pkt.params["param1"] = dst_addr
-        pkt.params["param2"] = length
-        pkt_id = self.submit_packet(pkt)
-        self.wait_packet(pkt_id)
-        return pkt_id
+    def memcpy(self, src_addr: int, dst_addr: int, length: int) -> int:
+        """
+        内存拷贝 (NVIDIA: Copy Engine)
+
+        OP_MEMCPY 命令 → GSP → CP → Copy Engine (DMA)
+        """
+        cmd = NPUCommand(op=OP_MEMCPY, engine=ENGINE_COPY)
+        cmd.set_addr(0, src_addr)
+        cmd.set_addr(1, dst_addr)
+        cmd.param2 = length & 0xFFFF
+        cmd.param3 = (length >> 16) & 0xFFFF
+
+        sem = self.alloc_semaphore()
+        self.push_command(cmd)
+        self.wait_semaphore(sem)
+        return sem.addr
 
     def mcu_task(self, entry_addr: int, param: int = 0) -> int:
-        """MCU 可信计算任务 → CP dispatch 到片上 MCU"""
-        pkt = CommandPacket(cmd_type=CMD_MCU_TASK)
-        pkt.params["param0"] = entry_addr
-        pkt.params["param1"] = param
-        pkt_id = self.submit_packet(pkt)
-        self.wait_packet(pkt_id)
-        return pkt_id
+        """
+        MCU 可信计算任务 (NVIDIA: Management Engine)
+
+        OP_MCU_TASK 命令 → GSP → CP → Management Engine (MCU)
+        """
+        cmd = NPUCommand(op=OP_MCU_TASK, engine=ENGINE_MGMT)
+        cmd.set_addr(0, entry_addr)
+        cmd.param2 = param & 0xFFFF
+
+        sem = self.alloc_semaphore()
+        self.push_command(cmd)
+        self.wait_semaphore(sem)
+        return sem.addr
 
     def rvv_op(self, kernel_addr: int, input_ptrs: List[int],
                 output_ptrs: List[int]) -> int:
-        """RVV 向量运算 → CP dispatch 到 NPU (RVV)"""
-        pkt = CommandPacket(cmd_type=CMD_RVV_OP)
-        pkt.params["param0"] = kernel_addr
-        pkt.data_ptrs = input_ptrs + output_ptrs
-        pkt_id = self.submit_packet(pkt)
-        self.wait_packet(pkt_id)
-        return pkt_id
+        """RVV 向量运算 (NVIDIA: Compute Engine)"""
+        cmd = NPUCommand(op=OP_RVV_OP, engine=ENGINE_COMPUTE)
+        cmd.set_addr(0, kernel_addr)
+        cmd.param2 = input_ptrs[0] & 0xFFFF if input_ptrs else 0
+        cmd.param3 = (input_ptrs[0] >> 16) if input_ptrs else 0
 
-    def fence(self) -> int:
-        """同步屏障 → CP"""
-        pkt = CommandPacket(cmd_type=CMD_FENCE)
-        pkt_id = self.submit_packet(pkt)
-        self.wait_packet(pkt_id)
-        return pkt_id
+        sem = self.alloc_semaphore()
+        self.push_command(cmd)
+        self.wait_semaphore(sem)
+        return sem.addr
+
+    def fence(self):
+        """同步屏障 (NVIDIA: fence command)"""
+        cmd = NPUCommand(op=OP_FENCE, engine=ENGINE_COMPUTE)
+        self.push_command(cmd)
+
+    def submit_work(self, cmds: List[NPUCommand],
+                     sem: Semaphore = None) -> int:
+        """
+        批量提交工作 (NVIDIA: 一次 doorbell 推一批命令)。
+
+        1. 连续写入 push buffer
+        2. 一次 doorbell
+        3. 等 semaphore
+        """
+        self.push_commands(cmds)
+        if sem:
+            self.wait_semaphore(sem)
+        return len(cmds)
 
     # ================================================================
     # 数据搬运 (Host ↔ LPDDR)
@@ -415,8 +472,8 @@ class CoralNPURuntime:
     def _alloc_data(self, size: int) -> int:
         addr = self._data_ptr
         self._data_ptr += size
-        if self._data_ptr > self.data_base + self.data_size:
-            raise MemoryError(f"LPDDR data full: need {size}B")
+        if self._data_ptr > self.lpddr_base + self.lpddr_size:
+            raise MemoryError(f"LPDDR full: need {size}B")
         return addr
 
     def _write_lpddr(self, addr: int, data):
@@ -463,8 +520,9 @@ class CoralNPURuntime:
     def dump_status(self):
         print(f"  Device: {self.get_device_name()} (mode={self.mode})")
         print(f"  LPDDR: {self.lpddr_size / 1024 / 1024:.0f} MB")
-        print(f"  Cmd Queue: {self._cmd_queue_ptr - self.cmd_queue_base}/"
-             f"{self.cmd_queue_size} B used")
+        print(f"  Push Buffer: {self.push_buffer_size}B, "
+             f"put_ptr=0x{self.put_ptr:X}")
+        print(f"  Semaphore: {self.semaphore_size}B")
         print(f"  Data: {self._data_ptr - self.data_base}/"
              f"{self.data_size} B used")
 
