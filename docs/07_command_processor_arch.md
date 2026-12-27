@@ -40,7 +40,7 @@
 │  └─────────────┼────────────────────────────────┼───────────────┘   │
 │                │                                  │                   │
 │  ┌─────────────▼────────────────────────────────────────────────┐  │
-│  │ GSP (GPU System Processor) = RISC-V 前端                    │  │
+│  │ RISC-V 前端 = RISC-V 前端                    │  │
 │  │  - doorbell 中断 → 检测 put_ptr 前进                        │  │
 │  │  - 从 push buffer 取命令 (get_ptr 前进)                      │  │
 │  │  - 解析命令 → 填入命令处理器队列                             │  │
@@ -71,9 +71,9 @@
 |------------|---------|------|
 | **Push Buffer** | LPDDR 命令流区域 | 线性命令流, 不是离散命令包 |
 | **Put Pointer** | `put_ptr` (Host 写) | Host 写命令时前进 |
-| **Get Pointer** | GSP 内部维护 | GSP 取命令时前进 |
-| **Doorbell** | BAR0[0x10] MMIO 写 | 写 put_ptr → 通知 GSP |
-| **GSP** | RISC-V 前端 | 取命令 → 解析 → 填 CP 队列 |
+| **Get Pointer** | RISC-V 内部维护 | RISC-V 取命令时前进 |
+| **Doorbell** | BAR0[0x10] MMIO 写 | 写 put_ptr → 通知 RISC-V 前端 |
+| **RISC-V** | RISC-V 前端 | 取命令 → 解析 → 填 CP 队列 |
 | **CP** | Command Processor | dispatch 到引擎 |
 | **Semaphore** | LPDDR semaphore 区域 | 引擎完成写 semaphore → Host 轮询 |
 | **Compute Engine** | NPU (VME + RVV) | 矩阵/向量运算 |
@@ -109,14 +109,14 @@ Host 侧 (Runtime.gemm):
   2. DMA: B[128,128] → LPDDR data[0x20000]
   3. 分配 semaphore @ LPDDR sem_base
   4. 写 OP_GEMM 命令到 push buffer (put_ptr 前进)
-  5. 写 doorbell: BAR0[0x10] = put_ptr → 通知 GSP
+  5. 写 doorbell: BAR0[0x10] = put_ptr → 通知 RISC-V 前端
   6. 轮询 semaphore: DMA 读 sem_addr → 值变化 → 完成
   7. DMA: C → Host
 
 SoC 侧:
-  8. GSP doorbell 中断 → 检测 put_ptr 前进
-  9. GSP 从 push buffer 取命令 (get_ptr 前进)
-  10. GSP 解析 → 填 CP 队列
+  8. RISC-V doorbell 中断 → 检测 put_ptr 前进
+  9. RISC-V 从 push buffer 取命令 (get_ptr 前进)
+  10. RISC-V 解析 → 填 CP 队列
   11. CP dispatch OP_GEMM → Compute Engine (NPU VME)
   12. Compute Engine 完成 → 写 semaphore
   13. Host 轮询到 semaphore → 完成
@@ -132,9 +132,9 @@ SoC 侧:
 | PENDING→QUEUED→DONE 状态机 | 无状态机, semaphore 通知 |
 | doorbell 写 packet_id | doorbell 写 put_ptr |
 | Host 轮询命令包 status | Host 轮询 semaphore |
-| 前端/后端分离显式 | GSP 内部处理 |
+| 前端/后端分离显式 | RISC-V 内部处理 |
 
-**NVIDIA 的优势**: push buffer 是线性流, GSP 顺序取命令,
+**NVIDIA 的优势**: push buffer 是线性流, RISC-V 顺序取命令,
 不需要离散包管理, 更高效, 与 CUDA 驱动行为一致。
 
 ---
@@ -148,7 +148,7 @@ Host 直接跑软件栈,通过 PCIe DMA 访问 SoC LPDDR。
 ```bash
 qemu-system-riscv64 \
     -M virt \
-    -kernel soc_kernel \          # 含 GSP + CP + 引擎固件
+    -kernel soc_kernel \          # 含 RISC-V + CP + 引擎固件
     -device ivshmem,shm=coralnpu,size=0x10000000 \  # 256MB = LPDDR
     -nographic
 ```
@@ -160,7 +160,7 @@ qemu-system-riscv64 \
 ```python
 runtime = CoralNPURuntime.instance(mode="qemu")
 
-# GEMM: push buffer 命令 → GSP → CP → Compute Engine → semaphore
+# GEMM: push buffer 命令 → RISC-V → CP → Compute Engine → semaphore
 C = runtime.gemm(A, B)
 
 # Memcpy: push buffer 命令 → Copy Engine → semaphore

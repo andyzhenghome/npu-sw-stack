@@ -35,7 +35,7 @@ NVIDIA GPU 架构 (Ampere/Hopper):
 │  └─────────────┼────────────────────────────────┼───────────────┘   │
 │                │                                  │                   │
 │  ┌─────────────▼────────────────────────────────────────────────┐  │
-│  │ GSP (GPU System Processor) = RISC-V 前端                    │  │
+│  │ 前端: RISC-V (取命令 + 预处理)                    │  │
 │  │  - doorbell 中断 → 检测 put_ptr 前进                        │  │
 │  │  - 从 push buffer 取命令 (get_ptr 前进)                      │  │
 │  │  - 解析命令 → 填入命令处理器队列                             │  │
@@ -195,8 +195,8 @@ class CoralNPURuntime:
     NVIDIA 关键机制:
     1. Push Buffer: 线性命令流 (不是离散命令包)
     2. Put/Get Pointer: Host 写 put_ptr, GPU 读 get_ptr
-    3. Doorbell: MMIO 写 → 通知 GSP 有新命令
-    4. GSP: RISC-V 前端, 取命令 → 填命令处理器队列
+    3. Doorbell: MMIO 写 → 通知 RISC-V 前端有新命令
+    4. RISC-V 前端: 取命令 → 填 CP 队列
     5. Semaphore: 引擎完成 → 写 semaphore → Host 轮询
     6. Engine: Compute(NPU) / Copy(DMA) / Mgmt(MCU)
 
@@ -228,7 +228,7 @@ class CoralNPURuntime:
 
         # Put pointer (Host 写: 命令写到哪了)
         self.put_ptr = self.push_buffer_base
-        # Get pointer (GSP 读: 取到哪了, 前端维护)
+        # Get pointer (RISC-V 读: 取到哪了, 前端维护)
 
         # Semaphore 区域 (LPDDR 命令流之后)
         self.semaphore_base = self.push_buffer_base + self.push_buffer_size
@@ -263,10 +263,10 @@ class CoralNPURuntime:
         logger.info(f"PCIe device initialized (mode={pcie_mode})")
 
     def init_device(self):
-        """初始化 SoC (NVIDIA: GSP + CP + Engines)"""
+        """初始化 SoC (RISC-V 前端 + CP + 引擎)"""
         if self.mode in ("qemu", "hw"):
-            self._pcie.write_bar0(0x18, 0x1)  # GSP_INIT
-        logger.info("SoC initialized (GSP front-end + CP + Engines)")
+            self._pcie.write_bar0(0x18, 0x1)  # RISC_V_INIT
+        logger.info("SoC initialized (RISC-V front-end + CP + Engines)")
 
     # ================================================================
     # Push Buffer 提交 (NVIDIA 核心机制)
@@ -278,7 +278,7 @@ class CoralNPURuntime:
 
         流程:
         1. 写入命令到 push buffer (put_ptr 前进)
-        2. 写 doorbell → 通知 GSP 有新命令
+        2. 写 doorbell → 通知 RISC-V 前端有新命令
 
         Host 只管写 push buffer + 推 doorbell, 不等完成。
         """
@@ -290,7 +290,7 @@ class CoralNPURuntime:
         self._write_lpddr(self.put_ptr, cmd.pack())
         self.put_ptr += NPUCommand.SIZE
 
-        # 2. 写 doorbell → 通知 GSP (NVIDIA: MMIO write advances put pointer)
+        # 2. 写 doorbell → 通知 RISC-V 前端 (NVIDIA: MMIO write advances put pointer)
         if self.mode in ("qemu", "hw"):
             self._pcie.write_bar0(0x10, self.put_ptr)  # DOORBELL: put_ptr
 
@@ -351,7 +351,7 @@ class CoralNPURuntime:
         流程:
         1. DMA: A, B → LPDDR data
         2. 写 OP_GEMM 命令到 push buffer
-        3. doorbell → GSP 取命令 → CP dispatch → Compute Engine
+        3. doorbell → RISC-V 取命令 → CP dispatch → Compute Engine
         4. 引擎完成 → 写 semaphore
         5. Host 轮询 semaphore → 完成
         """
@@ -390,7 +390,7 @@ class CoralNPURuntime:
         """
         内存拷贝 (NVIDIA: Copy Engine)
 
-        OP_MEMCPY 命令 → GSP → CP → Copy Engine (DMA)
+        OP_MEMCPY 命令 → RISC-V → CP → Copy Engine (DMA)
         """
         cmd = NPUCommand(op=OP_MEMCPY, engine=ENGINE_COPY)
         cmd.set_addr(0, src_addr)
@@ -407,7 +407,7 @@ class CoralNPURuntime:
         """
         MCU 可信计算任务 (NVIDIA: Management Engine)
 
-        OP_MCU_TASK 命令 → GSP → CP → Management Engine (MCU)
+        OP_MCU_TASK 命令 → RISC-V → CP → Management Engine (MCU)
         """
         cmd = NPUCommand(op=OP_MCU_TASK, engine=ENGINE_MGMT)
         cmd.set_addr(0, entry_addr)

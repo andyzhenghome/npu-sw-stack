@@ -32,13 +32,13 @@ class PCIeDevice:
     └──────────┴──────────┴──────────────┴──────────────┘
     """
 
-    # CSR 寄存器偏移 (BAR0) — NVIDIA 架构对齐
+    # CSR 寄存器偏移 (BAR0) — NVIDIA 机制, RISC-V 前端
     RESET_CONTROL  = 0x00  # R/W: bit0=RESET, bit1=CLOCK_GATE
-    # Doorbell (NVIDIA: MMIO write → 通知 GSP)
-    DOORBELL       = 0x10  # W: 写 put_ptr → 通知 GSP 有新命令
-    # GSP 状态 (前端)
-    GSP_STATUS     = 0x14  # R: GSP 状态 (idle/busy/fault)
-    GSP_INIT       = 0x18  # W: 写 0x1 → 初始化 GSP
+    # Doorbell (NVIDIA: MMIO write → 通知 RISC-V 前端)
+    DOORBELL       = 0x10  # W: 写 put_ptr → 通知 RISC-V 有新命令
+    # RISC-V 前端状态
+    RISCV_STATUS   = 0x14  # R: RISC-V 前端状态 (idle/busy/fault)
+    RISCV_INIT     = 0x18  # W: 写 0x1 → 初始化 RISC-V 前端
     # Semaphore (NVIDIA: 引擎完成 → 写 semaphore → Host 轮询)
     SEMAPHORE_BASE = 0x20  # R: semaphore 基地址
     # 引擎状态
@@ -207,32 +207,32 @@ class PCIeDevice:
         pass
 
     def wait_halted(self, timeout_ms: int = 10000) -> bool:
-        """等待 GSP 空闲 (兼容接口)"""
-        return self.wait_gsp_idle(timeout_ms)
+        """等待 RISC-V 前端空闲 (兼容接口)"""
+        return self.wait_riscv_idle(timeout_ms)
 
     def check_fault(self) -> bool:
-        """检查 GSP fault"""
-        return bool(self.read_bar0(self.GSP_STATUS) & 0x2)
+        """检查 RISC-V fault"""
+        return bool(self.read_bar0(self.RISCV_STATUS) & 0x2)
 
-    # ---- GSP 接口 (NVIDIA: GPU System Processor = RISC-V 前端) ----
+    # ---- RISC-V 前端接口 (NVIDIA: doorbell → 取命令) ----
 
-    def notify_gsp(self, put_ptr: int):
-        """写 doorbell → 通知 GSP 有新命令 (NVIDIA: MMIO write advances put ptr)"""
+    def notify_riscv(self, put_ptr: int):
+        """写 doorbell → 通知 RISC-V 前端 (NVIDIA: MMIO write advances put ptr)"""
         self.write_bar0(self.DOORBELL, put_ptr)
 
-    def wait_gsp_idle(self, timeout_ms: int = 10000) -> bool:
-        """等待 GSP 空闲 (所有命令已取走)"""
+    def wait_riscv_idle(self, timeout_ms: int = 10000) -> bool:
+        """等待 RISC-V 前端空闲 (所有命令已取走)"""
         deadline = time.time() + timeout_ms / 1000.0
         while time.time() < deadline:
-            status = self.read_bar0(self.GSP_STATUS)
-            if status & 0x1:  # GSP idle
+            status = self.read_bar0(self.RISCV_STATUS)
+            if status & 0x1:  # RISC-V idle
                 return True
             time.sleep(0.0001)
         return False
 
-    def init_gsp(self):
-        """初始化 GSP (NVIDIA: GSP boot + firmware load)"""
-        self.write_bar0(self.GSP_INIT, 0x1)
+    def init_riscv(self):
+        """初始化 RISC-V 前端 (NVIDIA: boot + firmware load)"""
+        self.write_bar0(self.RISCV_INIT, 0x1)
 
     # ---- 引擎状态 (NVIDIA: Compute/Copy/Mgmt Engine) ----
 
