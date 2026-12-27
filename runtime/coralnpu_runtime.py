@@ -18,6 +18,11 @@ CoralNPU 统一运行时 (Shared Runtime)
   - CoralNPURuntime.copy_d2h()   Device → Host
   - CoralNPURuntime.launch()     启动 kernel
   - CoralNPURuntime.sync()       同步
+
+模式:
+  - "sim":  纯 Python 仿真 (无硬件, 无 QEMU) — 单元测试
+  - "qemu": QEMU 环境 (Host QEMU ↔ SoC QEMU PCIe) — bringup 集成
+  - "hw":   真实硬件 (Host ↔ PCIe NPU SoC) — 生产
 """
 
 import logging
@@ -41,9 +46,24 @@ class CoralNPURuntime:
     3. Kernel 执行: 加载 + 启动 + 同步
     4. 设备管理: 初始化 / 复位 / 状态查询
 
-    模式:
-    - "sim":   仿真模式 (对接 coralnpu_v2_sim_pybind)
-    - "hw":    硬件模式 (对接 PCIe BAR)
+    三种模式:
+    ┌──────────────────────────────────────────────────────────────────┐
+    │  "sim"  纯 Python 字典, 不碰 PCIe/DMA/CSR                       │
+    │         用途: 快速单元测试, 验证逻辑                              │
+    │         环境: 任何有 Python 的机器                                │
+    │                                                                  │
+    │  "qemu" 走 PCIe BAR mmap + DMA + CSR, 但对端是 QEMU SoC          │
+    │         用途: bringup 阶段, 测试完整软件栈                         │
+    │         环境: Host QEMU (x86) ↔ SoC QEMU (RISC-V)                │
+    │                                                                  │
+    │  "hw"   走 PCIe BAR mmap + DMA + CSR, 对端是真实 NPU 硬件         │
+    │         用途: 生产环境                                           │
+    │         环境: Host (x86) ↔ PCIe NPU SoC                         │
+    └──────────────────────────────────────────────────────────────────┘
+
+    关键: "qemu" 和 "hw" 走完全相同的代码路径 (PCIeDevice),
+          区别只在于 PCIe 设备是 QEMU 模拟的还是真实的。
+          "sim" 模式跳过所有 PCIe/DMA/CSR 代码。
     """
 
     # ---- 全局单例 ----
@@ -75,10 +95,11 @@ class CoralNPURuntime:
         # 仿真内存 (sim 模式下替代真实硬件)
         self._sim_memory = {}
 
-        # PCIe 设备 (hw 模式)
+        # PCIe 设备 (qemu/hw 模式)
         self._pcie = None
 
-        if mode == "hw":
+        # qemu 和 hw 都走 PCIe 路径
+        if mode in ("qemu", "hw"):
             self._init_pcie()
 
         logger.info(f"CoralNPURuntime[{mode}] initialized: "
@@ -90,20 +111,19 @@ class CoralNPURuntime:
     # ================================================================
 
     def _init_pcie(self):
-        """硬件模式: 初始化 PCIe 连接"""
+        """PCIe 初始化 (qemu/hw 共用)"""
         from pcie_device import PCIeDevice
-        self._pcie = PCIeDevice(self.bdf, mode="hw")
+        # qemu 模式: QEMU SoC 的 PCIe 设备可能用 pci-stub 而非 uio
+        pcie_mode = "qemu" if self.mode == "qemu" else "hw"
+        self._pcie = PCIeDevice(self.bdf, mode=pcie_mode)
         # 释放 clock gate + reset
         self._pcie.write_bar0(0x00, 0x00)
-        logger.info("PCIe device initialized")
+        logger.info(f"PCIe device initialized (mode={pcie_mode})")
 
     def init_device(self):
         """初始化 NPU 设备 (CSR 复位流程)"""
-        if self.mode == "hw":
-            # 1. 释放 clock gate
-            self._pcie.write_bar0(0x00, 0x00)  # RESET_CONTROL: CLOCK_GATE=0
-            # 2. 释放 reset
-            self._pcie.write_bar0(0x00, 0x00)  # RESET_CONTROL: RESET=0
+        if self.mode in ("qemu", "hw"):
+            self._pcie.write_bar0(0x00, 0x00)  # RESET_CONTROL: CLOCK_GATE=0, RESET=0
         logger.info("Device initialized")
 
     # ================================================================
@@ -154,8 +174,8 @@ class CoralNPURuntime:
         """
         Host → Device 拷贝。
 
-        sim 模式: 直接写入仿真内存
-        hw 模式:  编程 DMA 描述符 + doorbell
+        sim 模式: 直接写入仿真内存字典
+        qemu/hw:  编程 DMA 描述符 + doorbell (走 PCIeDevice)
 
         Args:
             host_data: numpy array 或 bytes
@@ -177,9 +197,12 @@ class CoralNPURuntime:
             self._pcie.ring_doorbell()
             self._pcie.wait_dma()
 
-    def copy_d2h(self, npu_addr: int, host_shape, dtype) -> "np.ndarray":
+    def copy_d2h(self, npu_addr: int, host_shape, dtype):
         """
         Device → Host 拷贝。
+
+        sim 模式: 从仿真内存字典读取
+        qemu/hw:  DMA 描述符 + doorbell
 
         Returns:
             Host 上的 numpy 数组 (或 bytes)
@@ -211,27 +234,25 @@ class CoralNPURuntime:
                 self._pcie.wait_dma()
             return result
 
-    def copy_tensor_to_npu(self, tensor: np.ndarray, region: str = "dtcm") -> int:
+    def copy_tensor_to_npu(self, tensor, region: str = "dtcm") -> int:
         """
         便捷接口: 分配内存 + 拷贝数据。
 
         Returns:
             NPU 地址
         """
+        nbytes = tensor.nbytes if hasattr(tensor, 'nbytes') else len(tensor)
         if region == "ddr":
-            addr = self.alloc_ddr(tensor.nbytes)
+            addr = self.alloc_ddr(nbytes)
         else:
-            addr = self.alloc_dtcm(tensor.nbytes)
+            addr = self.alloc_dtcm(nbytes)
         self.copy_h2d(tensor, addr)
         return addr
 
     def copy_tensor_from_npu(self, npu_addr: int, shape, dtype,
-                              region: str = "dtcm") -> np.ndarray:
+                              region: str = "dtcm"):
         """便捷接口: 拷贝数据 + 释放内存"""
         result = self.copy_d2h(npu_addr, shape, dtype)
-        if region == "dtcm":
-            # 简化: 不真正 free, 实际需要内存池管理
-            pass
         return result
 
     # ================================================================
@@ -246,7 +267,10 @@ class CoralNPURuntime:
             ITCM 中的入口地址
         """
         addr = self.alloc_itcm(len(kernel_elf))
-        self.copy_h2d(np.frombuffer(kernel_elf, dtype=np.uint8), addr)
+        if np is not None:
+            self.copy_h2d(np.frombuffer(kernel_elf, dtype=np.uint8), addr)
+        else:
+            self.copy_h2d(kernel_elf, addr)
         logger.info(f"Kernel loaded: {len(kernel_elf)}B @ 0x{addr:X}")
         return addr
 
@@ -258,7 +282,7 @@ class CoralNPURuntime:
             entry_addr: ITCM 入口地址
             params: kernel 参数 (写入 DTCM 或 CSR)
         """
-        if self.mode == "hw":
+        if self.mode in ("qemu", "hw"):
             # 设置参数寄存器
             for i, (key, value) in enumerate(params.items()):
                 self._pcie.write_bar0(0x18 + i * 4, value)
@@ -270,12 +294,12 @@ class CoralNPURuntime:
 
     def sync(self, timeout_ms: int = 10000) -> bool:
         """等待执行完成"""
-        if self.mode == "hw":
+        if self.mode in ("qemu", "hw"):
             return self._pcie.wait_halted(timeout_ms)
         return True  # sim 模式同步执行
 
-    def execute(self, kernel_elf: bytes, inputs: Dict[str, np.ndarray],
-                outputs: Dict[str, tuple], region: str = "dtcm") -> Dict[str, np.ndarray]:
+    def execute(self, kernel_elf: bytes, inputs: Dict[str, Any],
+                outputs: Dict[str, tuple], region: str = "dtcm") -> Dict[str, Any]:
         """
         完整执行流程: 加载 → 拷贝输入 → 启动 → 同步 → 拷贝输出
 
@@ -305,8 +329,13 @@ class CoralNPURuntime:
         # 5. 拷贝输出
         results = {}
         for name, (shape, dtype) in outputs.items():
-            # 输出地址: 约定在固定位置 (实际需要 kernel 返回)
-            out_addr = self.alloc_dtcm(int(np.prod(shape)) * np.dtype(dtype).itemsize)
+            if np is not None:
+                out_size = int(np.prod(shape)) * np.dtype(dtype).itemsize
+            else:
+                out_size = 1
+                for s in shape:
+                    out_size *= s
+            out_addr = self.alloc_dtcm(out_size)
             results[name] = self.copy_tensor_from_npu(out_addr, shape, dtype, region)
 
         return results
@@ -337,6 +366,8 @@ class CoralNPURuntime:
     # 内部工具
     # ================================================================
 
-    def _host_phys(self, data: np.ndarray) -> int:
-        """Host 虚拟地址 → 物理地址 (hw 模式需要 IOMMU)"""
-        return data.ctypes.data
+    def _host_phys(self, data) -> int:
+        """Host 虚拟地址 → 物理地址 (qemu/hw 模式需要 IOMMU)"""
+        if hasattr(data, 'ctypes'):
+            return data.ctypes.data
+        return id(data)

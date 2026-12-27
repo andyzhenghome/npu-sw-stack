@@ -19,6 +19,10 @@ class PCIeDevice:
     """
     PCIe 设备抽象。
 
+    支持两种模式:
+    - "hw":  真实硬件 (UIO/vfio-pci 驱动映射 BAR)
+    - "qemu": QEMU 模拟硬件 (QEMU SoC 的 PCIe 设备)
+
     BAR 布局:
     ┌──────────┬──────────┬──────────────┬──────────────┐
     │   BAR0   │   BAR1   │     BAR2     │     BAR3     │
@@ -46,7 +50,7 @@ class PCIeDevice:
         """
         Args:
             bdf: PCIe Bus:Device.Function (如 "0000:01:00.0")
-            mode: "hw" 真实硬件, "sim" 仿真模式
+            mode: "hw" 真实硬件, "qemu" QEMU 模拟, "sim" 纯内存模拟
         """
         self.bdf = bdf
         self.mode = mode
@@ -55,11 +59,13 @@ class PCIeDevice:
 
         if mode == "hw":
             self._init_hw()
+        elif mode == "qemu":
+            self._init_qemu()
         else:
             self._init_sim()
 
     def _init_hw(self):
-        """初始化真实 PCIe 硬件"""
+        """初始化真实 PCIe 硬件 (UIO/vfio-pci)"""
         logger.info(f"Initializing PCIe device {self.bdf} (HW mode)")
 
         # 1. 读取 PCIe 配置空间
@@ -70,10 +76,12 @@ class PCIeDevice:
         logger.info(f"Vendor: 0x{vendor_id}, Device: 0x{device_id}")
 
         # 2. 启用 BAR (通过 UIO 驱动)
-        # 需要 root 权限或 vfio-pci 驱动
         uio_dev = self._find_uio_device()
         if uio_dev is None:
-            raise RuntimeError("No UIO device found. Load uio_pci_generic or vfio-pci.")
+            raise RuntimeError(
+                "No UIO device found. "
+                "Load uio_pci_generic or vfio-pci driver."
+            )
 
         # 3. 映射 BAR
         for bar_idx in range(4):
@@ -81,7 +89,60 @@ class PCIeDevice:
             self.bars[bar_idx] = mmap.mmap(bar_fd, self._get_bar_size(bar_idx))
             os.close(bar_fd)
 
-        logger.info(f"Mapped {len(self.bars)} BARs")
+        logger.info(f"Mapped {len(self.bars)} BARs (UIO)")
+
+    def _init_qemu(self):
+        """
+        初始化 QEMU 模拟 PCIe 设备。
+
+        QEMU SoC 的 PCIe 设备与真实硬件的区别:
+        1. QEMU 可能用 pci-stub 而非 uio → 用 /dev/mem 或 sysfs resource
+        2. DMA 在 QEMU 内是进程内内存拷贝 (对上层透明)
+        3. BAR 映射方式相同 (mmap), 但驱动绑定不同
+
+        QEMU PCIe 设备通常通过以下方式访问:
+        - sysfs resource: /sys/bus/pci/devices/{bdf}/resource{0-3}
+        - 或 QEMU 的 ivshmem/vhost-user 设备
+        """
+        logger.info(f"Initializing PCIe device {self.bdf} (QEMU mode)")
+
+        # 1. 读取 PCIe 配置空间 (QEMU 也通过 sysfs 暴露)
+        try:
+            with open(f"{self.sysfs_path}/vendor", "r") as f:
+                vendor_id = f.read().strip()
+            with open(f"{self.sysfs_path}/device", "r") as f:
+                device_id = f.read().strip()
+            logger.info(f"Vendor: 0x{vendor_id}, Device: 0x{device_id}")
+        except FileNotFoundError:
+            logger.warning(
+                f"sysfs not found for {self.bdf}, "
+                "ensure QEMU SoC PCIe device is visible on host"
+            )
+
+        # 2. 映射 BAR
+        # QEMU 方式 1: sysfs resource (需要 root 或正确权限)
+        # QEMU 方式 2: /dev/mem 直接映射物理地址
+        # QEMU 方式 3: QEMU 的 ivshmem (共享内存)
+
+        for bar_idx in range(4):
+            resource_path = f"{self.sysfs_path}/resource{bar_idx}"
+            try:
+                # 尝试 sysfs resource
+                with open(resource_path, "r+b") as f:
+                    bar_data = f.read(self._get_bar_size(bar_idx))
+                    self.bars[bar_idx] = bytearray(bar_data)
+                logger.debug(f"BAR{bar_idx} mapped via sysfs resource")
+            except (FileNotFoundError, PermissionError):
+                # 回退: 模拟 BAR (QEMU 环境未正确配置时)
+                bar_size = self._get_bar_size(bar_idx)
+                self.bars[bar_idx] = bytearray(bar_size)
+                logger.warning(
+                    f"BAR{bar_idx}: sysfs resource unavailable, "
+                    f"using simulated BAR ({bar_size}B). "
+                    f"Configure QEMU with -device ddrambar or similar."
+                )
+
+        logger.info(f"QEMU PCIe device initialized: {len(self.bars)} BARs")
 
     def _init_sim(self):
         """初始化仿真模式"""
