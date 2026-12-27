@@ -98,31 +98,21 @@
    → DMA 回传结果 → Host 内存 → PyTorch Tensor
 ```
 
-### 2.2 PCIe 数据传输流程
+### 2.2 PCIe 数据传输流程 (NVIDIA 风格: Push Buffer + Semaphore)
 
 ```
-Host (x86)                              NPU SoC (PCIe Device)
+Host (x86)                              SoC (RISC-V 前端 + CP)
    │                                         │
-   │  1. mmap BAR0 (CSR)                     │
-   │  ─────────────────────────────────→     │  BAR0: 控制寄存器
-   │  2. mmap BAR1 (DTCM)                    │
-   │  ─────────────────────────────────→     │  BAR1: 本地数据存储
-   │  3. mmap BAR2 (DMA Ring)                │
-   │  ─────────────────────────────────→     │  BAR2: DMA 描述符环
-   │                                         │
-   │  4. 写入 DMA 描述符 (源地址, 长度)      │
-   │  ─────────────────────────────────→     │
-   │  5. 写 doorbell寄存器触发DMA            │
-   │  ─────────────────────────────────→     │
-   │                                         │──→ DMA Engine 搬运数据
-   │                                         │     Host Mem → NPU DTCM
-   │  6. 写 NPU 命令 (PC_start, release)     │
-   │  ─────────────────────────────────→     │
-   │                                         │──→ NPU Core 执行
-   │                                         │     (RVV + VME 矩阵)
-   │  7. 轮询 STATUS 寄存器                  │
-   │  ←───────────────────────────────────   │  HALTED=1 表示完成
-   │  8. 读取结果 (BAR1 或 DMA 回传)         │
+   │  1. DMA: 命令 + 数据 → LPDDR             │
+   │  ─────────────────────────────────→     │  LPDDR: push buffer + data + semaphore
+   │  2. 写 doorbell (put_ptr)              │
+   │  ─────────────────────────────────→     │  通知 RISC-V 前端
+   │                                         │──→ RISC-V 取命令 → 解析 → 填 CP 队列
+   │                                         │──→ CP dispatch → Compute/Copy/Mgmt Engine
+   │                                         │──→ 引擎完成 → 写 semaphore
+   │  3. 轮询 semaphore (DMA 读 LPDDR)       │
+   │  ←───────────────────────────────────   │  semaphore 值变化 → 完成
+   │  4. DMA: 结果 → Host                    │
    │  ←───────────────────────────────────   │
    │                                         │
 ```
@@ -185,23 +175,22 @@ class NPUTritonBackend(TritonBackend):
     def codegen(self, ...): ...          # 代码生成
 ```
 
-### 3.3 PCIe Runtime 层
+### 3.3 NPU Runtime 层 (NVIDIA 风格)
 
-**职责**: Host 与 NPU SoC 之间的通信
+**职责**: Host 与 NPU SoC 之间的通信 (Push Buffer + Semaphore)
 
 **关键组件**:
-- `PCIeDevice`: PCIe 设备发现与 BAR 映射
-- `NPUMemory`: NPU 内存管理 (DTCM, DDR, DMA buffer)
-- `NPUCommandQueue`: 命令队列与同步
-- `NPUExecutor`: 执行调度
+- `NPURuntime`: 构建 push buffer, DMA 写入 LPDDR, doorbell 通知, semaphore 等待
+- `PCIeDevice`: PCIe BAR 映射 (doorbell 寄存器, DMA 引擎)
+- `Semaphore`: 引擎完成通知 (LPDDR 中的信号量)
+- `NPUCommand`: 8-byte 紧凑命令 (push buffer 中的命令流)
 
-**BAR 映射**:
-| BAR | 用途 | 访问方式 |
-|-----|------|---------|
-| BAR0 | CSR 控制寄存器 | mmap, 4KB |
-| BAR1 | DTCM 数据空间 | mmap, 1MB |
-| BAR2 | DMA 描述符环 | mmap, 4KB |
-| BAR3 | 外部 DDR 窗口 | mmap, 64MB |
+**LPDDR 布局**:
+| 区域 | 起始地址 | 大小 | 用途 |
+|------|---------|------|------|
+| Push Buffer | 0x00000000 | 64 KB | 命令流 (Host 写, RISC-V 读) |
+| Semaphore | 0x00010000 | 4 KB | 完成通知 (引擎写, Host 读) |
+| Data Buffer | 0x00011000 | ~256 MB | 权重/激活/中间结果 |
 
 ### 3.4 vLLM 层
 
@@ -242,7 +231,7 @@ class NPUWorker(vllm.Worker):
 | 内存 | vle, vse (向量 load/store) | 数据搬运 |
 | 控制 | fence, fence.i, ecall | 同步 |
 
-### 4.2 内存层次
+### 4.2 内存层次 (LPDDR 统一地址空间)
 
 ```
 ┌──────────────────────────────────────────────────────┐
@@ -250,19 +239,15 @@ class NPUWorker(vllm.Worker):
 │  ┌──────────────────────────────────────────────┐   │
 │  │  PyTorch Tensor, Model Weights, KV Cache    │   │
 │  └──────────────────────────────────────────────┘   │
-│           │ PCIe DMA (BAR2)                          │
+│           │ PCIe DMA (ivshmem 或真实 PCIe)           │
 │           ▼                                         │
-│  NPU External DDR (BAR3 window)                      │
+│  SoC LPDDR (256 MB, 统一地址空间)                    │
 │  ┌──────────────────────────────────────────────┐   │
-│  │  Model Weights (驻留), Intermediate Results │   │
+│  │ Push Buffer (64KB): 命令流                    │   │
+│  │ Semaphore (4KB): 完成通知                     │   │
+│  │ Data Buffer (~256MB): 权重/激活/中间结果       │   │
 │  └──────────────────────────────────────────────┘   │
-│           │ DMA / AXI Master                        │
-│           ▼                                         │
-│  NPU DTCM (BAR1, 32KB-1MB)                          │
-│  ┌──────────────────────────────────────────────┐   │
-│  │  Activation Buffers, KV Cache tiles, Scratch│   │
-│  └──────────────────────────────────────────────┘   │
-│           │ 128-bit DBus (single cycle)             │
+│           │ LPDDR ↔ DTCM (片上 DMA)                │
 │           ▼                                         │
 │  NPU Compute Units                                  │
 │  ┌──────────────────────────────────────────────┐   │

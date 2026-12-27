@@ -284,7 +284,7 @@ class PCIeDevice:
 
     def launch_gemm(self, a_addr: int, b_addr: int, c_addr: int,
                      m: int, n: int, k: int):
-        """启动 GEMM (兼容接口, 实际由 Runtime.submit_packet 处理)"""
+        """启动 GEMM (兼容接口, 实际由 Runtime.push_command 处理)"""
         pass
 
     def execute_gemm(self, a_addr, b_addr, c_addr, m, n, k) -> bool:

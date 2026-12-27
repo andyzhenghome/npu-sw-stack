@@ -15,7 +15,7 @@
 │  ├── PyTorch 2.x (CPU 模式)                     │
 │  ├── Triton (开发模式)                           │
 │  ├── vLLM (可选, 后期集成)                       │
-│  └── NPU 仿真器 (Verilator)                 │
+│  └── QEMU SoC (RISC-V, 模拟 NPU + PCIe)  │
 │                                                  │
 │  NPU SoC (PCIe Device)                          │
 │  ├── NPU Core (RV32IMF + RVV + VME)        │
@@ -47,7 +47,7 @@ pip install vllm
 pip install numpy pyelftools
 ```
 
-### 0.3 验证 NPU 仿真器
+### 0.3 验证 QEMU SoC 可运行
 
 ```bash
 cd /home/zhaoqing/work/npu
@@ -219,82 +219,56 @@ Step 4: 在 NPU 仿真器上验证
 
 ---
 
-## 阶段 3: PCIe Runtime 开发
+## 阶段 3: NPU Runtime 开发 (NVIDIA 风格)
 
-### 3.1 PCIe 设备发现
+### 3.1 Push Buffer 命令流
 
 ```python
-# PCIe 设备通过 /sys/bus/pci/devices/ 发现
-# VENDOR_ID=0xXXXX, DEVICE_ID=0xXXXX
+# NVIDIA 风格: 线性命令流, 不是离散命令包
+# Host 写命令到 push buffer → doorbell → RISC-V 取命令
 
-import mmap
-import os
-import struct
-
-class PCIeDevice:
-    def __init__(self, bdf="0000:01:00.0"):
-        self.bdf = bdf
-        self.sysfs_path = f"/sys/bus/pci/devices/{bdf}"
-        self.bars = {}  # BAR index → mmap 对象
-
-        # 启用 PCIe device
-        with open(f"{self.sysfs_path}/config", "rb") as f:
-            config = f.read(256)
-            # 读取 BAR0 地址
-            bar0_addr = struct.unpack_from("<I", config, 0x10)[0]
-
-        # 映射 BAR (需要 UIO 驱动或 vfio-pci)
-        bar0_fd = os.open(f"/dev/uio0", os.O_RDWR)
-        self.bars[0] = mmap.mmap(bar0_fd, 4096, offset=0)
+class NPURuntime:
+    def push_command(self, cmd: NPUCommand):
+        # 1. 写入命令到 push buffer (put_ptr 前进)
+        self._write_lpddr(self.put_ptr, cmd.pack())
+        self.put_ptr += NPUCommand.SIZE
+        # 2. 写 doorbell → 通知 RISC-V 前端
+        self._pcie.write_bar0(0x10, self.put_ptr)  # DOORBELL
 ```
 
-### 3.2 DMA 编程模式
+### 3.2 Semaphore 同步机制
 
 ```
-DMA 描述符环 ( BAR2, 4KB ):
+Semaphore (LPDDR, 4KB):
 ┌─────────────────────────────────────────────────────────────┐
-│  Descriptor[0]                                              │
-│  ├── src_addr: Host DDR 物理地址 (0x7f00_0000)            │
-│  ├── dst_addr: NPU DTCM 地址 (0x1000_0000)               │
-│  ├── length:    4096 bytes                               │
-│  ├── flags:     DMA_H2D (Host to Device)                 │
-│  └── next:      &Descriptor[1]                           │
-│                                                             │
-│  Descriptor[1]                                              │
-│  ├── src_addr: NPU DTCM 地址                              │
-│  ├── dst_addr: Host DDR 物理地址                          │
-│  ├── length:    4096 bytes                               │
-│  ├── flags:     DMA_D2H (Device to Host)                 │
-│  └── next:      NULL (链尾)                               │
+│  sem[0]: u32  (Compute Engine 完成时写)                     │
+│  sem[1]: u32  (Copy Engine 完成时写)                        │
+│  sem[2]: u32  (Mgmt Engine 完成时写)                       │
+│  ...                                                        │
+│  Host 轮询 sem_addr → 值变化 → 完成                        │
 └─────────────────────────────────────────────────────────────┘
 
-Doorbell 寄存器 ( BAR0 + 0x20):
-  写入 descriptor 地址 → 触发 DMA 链执行
+Doorbell (BAR0 + 0x10):
+  写 put_ptr → 通知 RISC-V 前端取命令
 ```
 
 ### 3.3 NPU 执行流程
 
 ```python
-class NPUExecutor:
-    def execute_kernel(self, kernel_elf, input_tensors, output_tensors):
-        # 1. DMA: 输入数据 → NPU DTCM
-        self.dma.h2d(input_tensors, npu_dtcm_addr)
-
-        # 2. 加载 kernel 到 ITCM
-        self.load_program(kernel_elf, npu_itcm_addr)
-
-        # 3. 设置 PC start
-        self.write_csr(PC_START, npu_itcm_addr)
-
-        # 4. 释放 reset
-        self.write_csr(RESET_CONTROL, 0)
-
-        # 5. 等待完成 (轮询 STATUS)
-        while not self.read_csr(STATUS) & HALTED:
-            pass
-
-        # 6. DMA: 结果 → Host
-        self.dma.d2h(output_tensors, npu_dtcm_addr)
+class NPURuntime:
+    def gemm(self, a, b):
+        # 1. DMA: A, B → LPDDR data
+        a_addr = self._copy_to_lpddr(a)
+        b_addr = self._copy_to_lpddr(b)
+        # 2. 分配 semaphore
+        sem = self.alloc_semaphore()
+        # 3. 写 OP_GEMM 命令到 push buffer
+        cmd = NPUCommand(op=OP_GEMM, engine=ENGINE_COMPUTE)
+        self.push_command(cmd)
+        # 4. 等待 semaphore (RISC-V → CP → Compute Engine → sem)
+        self.wait_semaphore(sem)
+        # 5. DMA: C → Host
+        return self._copy_from_lpddr(c_addr, (m, n), dtype)
 ```
 
 ---

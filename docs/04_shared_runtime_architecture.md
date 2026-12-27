@@ -20,18 +20,18 @@
 │  │  · tensor   │               │  · alloc()       内存分配       │    │
 │  │  .to(pu1)   │               │  · copy_h2d()     Host→Device  │    │
 │  └─────────────┘               │  · copy_d2h()     Device→Host  │    │
-│                                │  · launch_kernel() 执行        │    │
-│  ┌─────────────┐  platform     │  · sync()          同步        │    │
+│                                │  · push_command() 命令提交        │    │
+│  ┌─────────────┐  platform     │  · wait_semaphore() 等待完成        │    │
 │  │  vLLM       │ ─────────────→ │                                │    │
 │  │             │  plugin        │  ┌──────────────────────────┐  │    │
-│  │  · Engine   │               │  │ PCIe Layer (hw 模式)     │  │    │
-│  │  · Sched.   │               │  │  · BAR mmap              │  │    │
-│  │  · Worker   │               │  │  · DMA Ring              │  │    │
-│  │  · PagedAttn│               │  │  · CSR 寄存器            │  │    │
+│  │  · Engine   │               │  │ PCIe Layer (hw/qemu 模式)     │  │    │
+│  │  · Sched.   │               │  │  · BAR mmap (doorbell)              │  │    │
+│  │  · Worker   │               │  │  · DMA → LPDDR              │  │    │
+│  │  · PagedAttn│               │  │  · Semaphore 轮询            │  │    │
 │  └─────────────┘               │  └──────────────────────────┘  │    │
 │                                │  ┌──────────────────────────┐  │    │
 │  ┌─────────────┐  hardware     │  │ Sim Layer (sim 模式)     │  │    │
-│  │  Triton     │ ─────────────→ │  │  · npu_v2_sim_pybind│  │    │
+│  │  Triton     │ ─────────────→ │  │  · Python bytearray│  │    │
 │  │             │  backend      │  │  · 内存直接访问          │  │    │
 │  │  · Kernel   │               │  └──────────────────────────┘  │    │
 │  │  · IR 编译   │               │                                │    │
@@ -85,8 +85,8 @@ torch.library.impl("npu::matmul", "privateuseone", matmul_pu1)
 def matmul_pu1(a, b):
     npu_a = runtime.copy_tensor_to_npu(a.numpy())
     npu_b = runtime.copy_tensor_to_npu(b.numpy())
-    runtime.launch_kernel(...)
-    runtime.sync()
+    runtime.push_command(cmd)
+    runtime.wait_semaphore(sem)
     return runtime.copy_tensor_from_npu(...)
 ```
 
@@ -213,8 +213,8 @@ backend.runtime.load_kernel(elf)  # 同一个实例
 | `copy_h2d(data, addr)` | Host → Device | 三层都用 |
 | `copy_d2h(addr, shape)` | Device → Host | 三层都用 |
 | `load_kernel(elf)` | 加载 kernel | Triton |
-| `launch_kernel(addr, params)` | 启动执行 | 三层都用 |
-| `sync()` | 等待完成 | 三层都用 |
+| `push_command(cmd)` | 命令提交 | 三层都用 |
+| `wait_semaphore(sem)` | 等待完成 | 三层都用 |
 | `get_device_name()` | 设备名 | vLLM |
 | `get_total_memory()` | 总内存 | vLLM |
 
@@ -232,8 +232,8 @@ backend.runtime.load_kernel(elf)  # 同一个实例
 2. PyTorch 模型前向
    └→ npu::matmul (privateuseone dispatch)
        └→ NPURuntime.copy_h2d()     ← 共享 Runtime
-       └→ NPURuntime.launch_kernel()
-       └→ NPURuntime.sync()
+       └→ NPURuntime.push_command(cmd)
+       └→ NPURuntime.wait_semaphore(sem)
        └→ NPURuntime.copy_d2h()
 
 3. Triton 编译 (首次)
@@ -254,7 +254,7 @@ backend.runtime.load_kernel(elf)  # 同一个实例
 ```
 Phase 1: Runtime 基础
 ├── 实现 NPURuntime (内存 + 搬运 + 执行)
-├── sim 模式: 对接 npu_v2_sim_pybind
+├── sim 模式: 对接 Python bytearray
 └── 验证: 简单的 alloc/copy/launch
 
 Phase 2: Triton Backend

@@ -18,7 +18,7 @@
 
 ### 1.1 硬件不能直接跑模型
 
-你手里有一颗自研 NPU 芯片（比如 NPU），它能执行 RISC-V 指令，有向量引擎和矩阵引擎。但你要跑的是 DeepSeek——一个几十 GB 参数的 Transformer 模型。
+你手里有一颗自研 NPU 芯片，它能执行 RISC-V 指令，有向量引擎和矩阵引擎。但你要跑的是 DeepSeek——一个几十 GB 参数的 Transformer 模型。
 
 问题来了：
 
