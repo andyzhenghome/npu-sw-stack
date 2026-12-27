@@ -3,21 +3,37 @@
 基于 **PyTorch (privateuse1) + vLLM (platform plugin) + Triton (hardware backend)** 三层框架,
 共享一套 CoralNPU Runtime, 为自研 NPU 构建软件栈的完整学习项目。
 
+**架构**: Command Processor 模式 (类似 AMD) — Host 提交命令包到 SoC LPDDR,
+SoC 的 RISC-V 取包做前置处理, CP dispatch 到 NPU/DMA/MCU。
+
 ## 核心架构: 三层共享一套 Runtime
 
 ```
 ┌─────────────────────────────────────────────────────────────────────┐
 │  PyTorch ── privateuse1 ──┐                                        │
-│                            ├──→ CoralNPU Runtime (唯一实现)         │
+│                            ├──→ CoralNPU Runtime (单例)             │
 │  vLLM   ── platform plugin┤     ┌──────────────────────────────┐   │
-│                            │     │ sim 模式: pybind 仿真器      │   │
-│  Triton ── hardware backend┘     │ hw 模式: PCIe BAR + DMA      │   │
+│                            │     │ 1. 构建命令包 (CommandPacket)│   │
+│  Triton ── hardware backend┘     │ 2. DMA → SoC LPDDR         │   │
+│                                 │ 3. doorbell → 通知 CP       │   │
+│                                 │ 4. 轮询 LPDDR → 等完成      │   │
+│                                 │                              │   │
+│                                 │ sim: Python bytearray        │   │
+│                                 │ qemu: ivshmem/shared mem     │   │
+│                                 │ hw: PCIe DMA → LPDDR         │   │
 │                                 └──────────────────────────────┘   │
 └─────────────────────────────────────────────────────────────────────┘
-                                    │
+                                    │ PCIe DMA
                                     ▼
-                          CoralNPU SoC (PCIe)
-                          RV32IMF + RVV 1.0 + VME Matrix
+                    ┌────────────────────────────────┐
+                    │  SoC (RISC-V + Command Processor)│
+                    │  ┌─────┐    ┌─────┐    ┌─────┐ │
+                    │  │ RISC-V│ → │ CP  │ → │NPU  │ │
+                    │  │取包   │    │queue│    │DMA  │ │
+                    │  │前置   │    │dispatch│MCU │ │
+                    │  └─────┘    └─────┘    └─────┘ │
+                    │  LPDDR: cmd_queue + data_buf  │
+                    └────────────────────────────────┘
 ```
 
 ## 目录结构

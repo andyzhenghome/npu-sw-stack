@@ -32,19 +32,13 @@ class PCIeDevice:
     └──────────┴──────────┴──────────────┴──────────────┘
     """
 
-    # CSR 寄存器偏移 (BAR0)
+    # CSR 寄存器偏移 (BAR0) — Command Processor 架构
     RESET_CONTROL  = 0x00  # R/W: bit0=RESET, bit1=CLOCK_GATE
-    PC_START       = 0x04  # R/W: 启动地址
-    STATUS         = 0x08  # R:   bit0=HALTED, bit1=FAULT
-    DMA_DOORBELL   = 0x10  # W:  触发 DMA
-    DMA_STATUS    = 0x14  # R:  DMA 状态
-    PARAM_A_ADDR   = 0x18  # R/W: GEMM A 地址
-    PARAM_B_ADDR   = 0x1C  # R/W: GEMM B 地址
-    PARAM_C_ADDR   = 0x20  # R/W: GEMM C 地址
-    PARAM_M        = 0x24  # R/W: M 维度
-    PARAM_N        = 0x28  # R/W: N 维度
-    PARAM_K        = 0x2C  # R/W: K 维度
-    CMD_LAUNCH     = 0x30  # W: 启动计算
+    CP_DOORBELL   = 0x10  # W: 写 packet_id → 通知 CP 有新命令包
+    CP_STATUS     = 0x14  # R: CP 状态 (idle/busy/fault)
+    CP_INIT       = 0x18  # W: 写 0x1 → 初始化 CP
+    DMA_DOORBELL  = 0x20  # W: 触发 DMA (数据搬运)
+    DMA_STATUS   = 0x24  # R: DMA 状态
 
     def __init__(self, bdf: str = "0000:01:00.0", mode: str = "sim"):
         """
@@ -205,22 +199,36 @@ class PCIeDevice:
         self.write_bar0(self.RESET_CONTROL, 0x0)  # RESET=0, CLOCK_GATE=0
 
     def set_pc_start(self, addr: int):
-        """设置启动地址"""
-        self.write_bar0(self.PC_START, addr)
+        """设置启动地址 (兼容接口, CP 架构下由命令包处理)"""
+        pass
 
     def wait_halted(self, timeout_ms: int = 10000) -> bool:
-        """等待 NPU 执行完成"""
-        deadline = time.time() + timeout_ms / 1000.0
-        while time.time() < deadline:
-            status = self.read_bar0(self.STATUS)
-            if status & 0x1:  # HALTED
-                return True
-            time.sleep(0.0001)
-        return False  # timeout
+        """等待 CP 空闲 (兼容接口)"""
+        return self.wait_cp_idle(timeout_ms)
 
     def check_fault(self) -> bool:
-        """检查是否有 fault"""
-        return bool(self.read_bar0(self.STATUS) & 0x2)
+        """检查 CP fault"""
+        return bool(self.read_bar0(self.CP_STATUS) & 0x2)
+
+    # ---- CP (Command Processor) 接口 ----
+
+    def notify_cp(self, packet_id: int):
+        """通知 CP 有新命令包 (写 doorbell)"""
+        self.write_bar0(self.CP_DOORBELL, packet_id)
+
+    def wait_cp_idle(self, timeout_ms: int = 10000) -> bool:
+        """等待 CP 空闲 (所有命令完成)"""
+        deadline = time.time() + timeout_ms / 1000.0
+        while time.time() < deadline:
+            status = self.read_bar0(self.CP_STATUS)
+            if status & 0x1:  # CP idle
+                return True
+            time.sleep(0.0001)
+        return False
+
+    def init_cp(self):
+        """初始化 Command Processor"""
+        self.write_bar0(self.CP_INIT, 0x1)
 
     # ---- DMA 接口 ----
 
@@ -254,23 +262,16 @@ class PCIeDevice:
             time.sleep(0.0001)
         return False
 
-    # ---- GEMM 执行接口 ----
+    # ---- GEMM 执行接口 (兼容接口, CP 架构下由 Runtime 处理) ----
 
     def launch_gemm(self, a_addr: int, b_addr: int, c_addr: int,
                      m: int, n: int, k: int):
-        """启动 GEMM 计算"""
-        self.write_bar0(self.PARAM_A_ADDR, a_addr)
-        self.write_bar0(self.PARAM_B_ADDR, b_addr)
-        self.write_bar0(self.PARAM_C_ADDR, c_addr)
-        self.write_bar0(self.PARAM_M, m)
-        self.write_bar0(self.PARAM_N, n)
-        self.write_bar0(self.PARAM_K, k)
-        self.write_bar0(self.CMD_LAUNCH, 0x1)  # 启动
+        """启动 GEMM (兼容接口, 实际由 Runtime.submit_packet 处理)"""
+        pass
 
     def execute_gemm(self, a_addr, b_addr, c_addr, m, n, k) -> bool:
-        """完整的 GEMM 执行流程"""
-        self.launch_gemm(a_addr, b_addr, c_addr, m, n, k)
-        return self.wait_halted()
+        """完整 GEMM 执行 (兼容接口)"""
+        pass
 
     # ---- 内存管理 ----
 
