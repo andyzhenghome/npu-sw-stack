@@ -1,0 +1,5 @@
+# requirements.txt — 锁定版本, 保证团队一致
+torch==2.4.0
+triton==3.0.0
+numpy==1.26.0
+pyelftools==0.30
