@@ -32,13 +32,18 @@ class PCIeDevice:
     └──────────┴──────────┴──────────────┴──────────────┘
     """
 
-    # CSR 寄存器偏移 (BAR0) — Command Processor 架构
+    # CSR 寄存器偏移 (BAR0) — 前端 RISC-V + 后端 CP
     RESET_CONTROL  = 0x00  # R/W: bit0=RESET, bit1=CLOCK_GATE
-    CP_DOORBELL   = 0x10  # W: 写 packet_id → 通知 CP 有新命令包
-    CP_STATUS     = 0x14  # R: CP 状态 (idle/busy/fault)
-    CP_INIT       = 0x18  # W: 写 0x1 → 初始化 CP
-    DMA_DOORBELL  = 0x20  # W: 触发 DMA (数据搬运)
-    DMA_STATUS   = 0x24  # R: DMA 状态
+    # 前端 RISC-V (取包 + 预处理)
+    FE_DOORBELL    = 0x10  # W: 写 packet_id → 前端检测到新命令包
+    FE_STATUS      = 0x14  # R: 前端状态 (idle/busy/fault)
+    # 后端 CP (dispatch 到执行引擎)
+    CP_INIT        = 0x18  # W: 写 0x1 → 初始化 CP
+    CP_DOORBELL    = 0x20  # W: CP doorbell (批量提交时用)
+    CP_STATUS      = 0x24  # R: CP 状态 (idle/busy/fault)
+    # DMA (数据搬运)
+    DMA_DOORBELL   = 0x30  # W: 触发 DMA
+    DMA_STATUS    = 0x34  # R: DMA 状态
 
     def __init__(self, bdf: str = "0000:01:00.0", mode: str = "sim"):
         """
@@ -210,10 +215,30 @@ class PCIeDevice:
         """检查 CP fault"""
         return bool(self.read_bar0(self.CP_STATUS) & 0x2)
 
-    # ---- CP (Command Processor) 接口 ----
+    # ---- 前端 RISC-V 接口 (取包 + 预处理) ----
+
+    def notify_front_end(self, packet_id: int):
+        """通知前端 RISC-V 有新命令包 (写 FE doorbell)"""
+        self.write_bar0(self.FE_DOORBELL, packet_id)
+
+    def wait_front_end_idle(self, timeout_ms: int = 10000) -> bool:
+        """等待前端 RISC-V 空闲 (所有包已取走)"""
+        deadline = time.time() + timeout_ms / 1000.0
+        while time.time() < deadline:
+            status = self.read_bar0(self.FE_STATUS)
+            if status & 0x1:  # FE idle
+                return True
+            time.sleep(0.0001)
+        return False
+
+    # ---- 后端 CP 接口 (dispatch) ----
+
+    def init_cp(self):
+        """初始化后端 CP"""
+        self.write_bar0(self.CP_INIT, 0x1)
 
     def notify_cp(self, packet_id: int):
-        """通知 CP 有新命令包 (写 doorbell)"""
+        """通知 CP (批量提交时用)"""
         self.write_bar0(self.CP_DOORBELL, packet_id)
 
     def wait_cp_idle(self, timeout_ms: int = 10000) -> bool:
@@ -225,10 +250,6 @@ class PCIeDevice:
                 return True
             time.sleep(0.0001)
         return False
-
-    def init_cp(self):
-        """初始化 Command Processor"""
-        self.write_bar0(self.CP_INIT, 0x1)
 
     # ---- DMA 接口 ----
 
