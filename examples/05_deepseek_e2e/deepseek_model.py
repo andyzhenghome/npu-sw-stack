@@ -13,19 +13,54 @@ import logging
 
 logger = logging.getLogger("DeepSeekModel")
 
-try:
-    import torch.library
-    if not hasattr(torch.ops, "npu"):
-        torch.library.define("npu::matmul", "Tensor(Tensor, Tensor) -> Tensor")
-        torch.library.define("npu::rms_norm", "Tensor(Tensor, Tensor, float) -> Tensor")
-        torch.library.define("npu::flash_attn", "Tensor(Tensor, Tensor, Tensor, float) -> Tensor")
-        torch.library.impl("npu::matmul", "CPU", lambda a, b: torch.matmul(a, b))
-        torch.library.impl("npu::rms_norm", "CPU",
-                           lambda x, w, eps: F.rms_norm(x, (x.shape[-1],), w, eps))
-        torch.library.impl("npu::flash_attn", "CPU",
-                           lambda q, k, v, scale: F.scaled_dot_product_attention(q, k, v))
-except (ImportError, AttributeError):
-    pass
+_NPU_SCHEMAS = {
+    "matmul": "(Tensor a, Tensor b) -> Tensor",
+    "rms_norm": "(Tensor x, Tensor w, float eps) -> Tensor",
+    "flash_attn": "(Tensor q, Tensor k, Tensor v, float scale) -> Tensor",
+}
+
+
+def _rms_norm_cpu(x, w, eps: float):
+    """CPU fallback: RMSNorm"""
+    variance = x.to(torch.float32).pow(2).mean(dim=-1, keepdim=True)
+    return (x * torch.rsqrt(variance + eps) * w).to(x.dtype)
+
+
+def _flash_attn_cpu(q, k, v, scale: float):
+    """CPU fallback: Flash Attention (显式使用 scale)"""
+    attn = torch.matmul(q, k.transpose(-2, -1)) * scale
+    attn = torch.softmax(attn, dim=-1)
+    return torch.matmul(attn, v)
+
+
+def _register_npu_ops():
+    """注册 npu:: 算子 (已注册的跳过, 例如被 custom_add_op 先注册过)"""
+    try:
+        import torch.library
+    except ImportError:
+        return
+    registered = {
+        n.split("::", 1)[1]
+        for n in torch._C._dispatch_get_all_op_names()
+        if n.startswith("npu::")
+    }
+    for name, schema in _NPU_SCHEMAS.items():
+        if name not in registered:
+            torch.library.define(f"npu::{name}", schema)
+    fallbacks = {
+        "matmul": torch.matmul,
+        "rms_norm": _rms_norm_cpu,
+        "flash_attn": _flash_attn_cpu,
+    }
+    for name, fn in fallbacks.items():
+        qualname = f"npu::{name}"
+        # 已经有 CPU kernel 就不重复注册 (避免 override 警告)
+        if torch._C._dispatch_has_kernel_for_dispatch_key(qualname, "CPU"):
+            continue
+        torch.library.impl(qualname, "CPU", fn)
+
+
+_register_npu_ops()
 
 
 class NPU_RMSNorm(nn.Module):

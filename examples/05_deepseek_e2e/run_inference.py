@@ -8,21 +8,26 @@
 import torch
 import torch.nn.functional as F
 import logging
+import os
 import sys
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(message)s")
 logger = logging.getLogger("run_inference")
 
-# 导入自定义算子注册
-sys.path.insert(0, "../01_pytorch_custom_op")
-import custom_add_op  # noqa: F401 (注册算子)
+# 路径基于脚本自身位置, 不依赖当前工作目录
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_EXAMPLES = os.path.dirname(_HERE)
 
-# 导入 NPU Runtime
-sys.path.insert(0, "../03_pcie_backend")
+# 导入自定义算子注册
+sys.path.insert(0, os.path.join(_EXAMPLES, "01_pytorch_custom_op"))
+import custom_add_op  # noqa: F401,E402 (注册算子)
+
+# 导入 NPU Runtime / 执行器
+sys.path.insert(0, os.path.join(_EXAMPLES, "03_pcie_backend"))
 from npu_executor import NPUExecutor  # noqa: E402
 
 # 导入 DeepSeek 模型
-from deepseek_model import deepseek_tiny, DeepSeekConfig  # noqa: E402
+from deepseek_model import deepseek_tiny, DeepSeekConfig  # noqa: E402,F401
 
 
 def run_e2e_inference(

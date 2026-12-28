@@ -14,6 +14,16 @@ import triton
 import triton.language as tl
 import logging
 
+
+def _has_triton_driver() -> bool:
+    """Triton kernel 需要真实的 GPU 驱动; 纯 CPU 机器上返回 False"""
+    try:
+        from triton.runtime import driver
+        driver.active.get_current_device()
+        return True
+    except Exception:  # noqa: BLE001 (无驱动时 triton 抛 RuntimeError)
+        return False
+
 logger = logging.getLogger(__name__)
 
 
@@ -301,9 +311,13 @@ def test_matmul_triton():
     print("=" * 60)
 
     try:
-        import triton
+        import triton  # noqa: F401
     except ImportError:
         print("SKIP: Triton not installed")
+        return
+
+    if not _has_triton_driver():
+        print("SKIP: 没有可用的 Triton 驱动 (kernel 需要 NVIDIA/AMD GPU)")
         return
 
     a = torch.randn(256, 256, dtype=torch.float16)

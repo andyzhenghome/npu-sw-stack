@@ -20,11 +20,20 @@ vLLM 的平台插件机制:
 """
 
 import logging
+import os
+import sys
 from typing import List, Optional
 
 logger = logging.getLogger("VLLMPlatformPlugin")
 
-from npu_runtime import NPURuntime
+# 三层共享 Runtime 在 <repo>/runtime (直接运行本文件时也能找到)
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))))
+_RUNTIME_DIR = os.path.join(_REPO_ROOT, "runtime")
+if _RUNTIME_DIR not in sys.path:
+    sys.path.insert(0, _RUNTIME_DIR)
+
+from npu_runtime import NPURuntime  # noqa: E402
 
 
 class NPUPlatform:
@@ -87,8 +96,7 @@ class NPUPlatform:
     # ---- Worker 工厂 ----
 
     def create_worker(self, model_config, cache_config, **kwargs):
-        """创建 NPU Worker"""
-        from npu_worker import NPUWorker
+        """创建 NPU Worker (本模块的 NPUWorker, 共用同一个 Runtime)"""
         return NPUWorker(
             model_config=model_config,
             cache_config=cache_config,

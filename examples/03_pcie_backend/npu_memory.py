@@ -7,7 +7,7 @@ NPU 内存管理
 import numpy as np
 import logging
 from typing import Dict, Optional
-from .pcie_device import PCIeDevice
+from pcie_device import PCIeDevice
 
 logger = logging.getLogger("NPUMemory")
 

@@ -28,11 +28,20 @@ Triton 的后端机制:
 """
 
 import logging
+import os
+import sys
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger("TritonNPUBackend")
 
-from npu_runtime import NPURuntime
+# 三层共享 Runtime 在 <repo>/runtime (直接运行本文件时也能找到)
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))))
+_RUNTIME_DIR = os.path.join(_REPO_ROOT, "runtime")
+if _RUNTIME_DIR not in sys.path:
+    sys.path.insert(0, _RUNTIME_DIR)
+
+from npu_runtime import NPURuntime  # noqa: E402
 
 
 # ============================================================================

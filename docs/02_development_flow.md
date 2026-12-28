@@ -65,11 +65,11 @@ bazel build //examples:npu_v2_hello_world_add_floats
 ```python
 # torch.library 三步走:
 # 1. 定义算子签名
-torch.library.define("npu::my_op", "Tensor(Tensor, Tensor) -> Tensor")
+torch.library.define("npu::my_op", "(Tensor a, Tensor b) -> Tensor")
 # 2. 提供 CPU fallback (用于调试)
 torch.library.impl("npu::my_op", "CPU", cpu_fallback_fn)
 # 3. 提供 NPU 实现 (dispatch 到你的后端)
-torch.library.impl("npu::my_op", "npu", npu_impl_fn)
+torch.library.impl("npu::my_op", "privateuseone", npu_impl_fn)
 ```
 
 ### 1.2 开发步骤
@@ -94,7 +94,7 @@ import torch
 import torch.library
 
 # Step 1: 定义算子
-torch.library.define("npu::matmul", "Tensor(Tensor, Tensor) -> Tensor")
+torch.library.define("npu::matmul", "(Tensor a, Tensor b) -> Tensor")
 
 # Step 2: CPU fallback (调试用)
 def matmul_cpu(a, b):

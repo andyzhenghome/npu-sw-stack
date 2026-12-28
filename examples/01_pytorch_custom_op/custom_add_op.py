@@ -11,6 +11,13 @@ PyTorch 自定义算子示例: torch.library 注册 + 自定义后端 dispatch
 import torch
 import torch.library
 import logging
+import os
+import sys
+
+# 三层共享 Runtime (本仓库唯一的 runtime 实现) 在 <repo>/runtime
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(_REPO_ROOT, "runtime"))
 
 logger = logging.getLogger(__name__)
 
@@ -20,22 +27,22 @@ logger = logging.getLogger(__name__)
 # ============================================================================
 
 # 定义 matmul 算子签名
-# 格式: "namespace::op_name", "返回类型(参数类型)"
+# 格式: "namespace::op_name", "(参数类型 a, ...) -> 返回类型"  (torch>=2.4 ATen schema)
 torch.library.define(
     "npu::matmul",
-    "Tensor(Tensor, Tensor) -> Tensor"
+    "(Tensor a, Tensor b) -> Tensor"
 )
 
 # 定义 rms_norm 算子签名
 torch.library.define(
     "npu::rms_norm",
-    "Tensor(Tensor, Tensor, float) -> Tensor"
+    "(Tensor x, Tensor w, float eps) -> Tensor"
 )
 
 # 定义 flash_attention 算子签名
 torch.library.define(
     "npu::flash_attn",
-    "Tensor(Tensor, Tensor, Tensor, float) -> Tensor"
+    "(Tensor q, Tensor k, Tensor v, float scale) -> Tensor"
 )
 
 
@@ -86,7 +93,7 @@ class NPUDispatcher:
     def __init__(self, mode="sim"):
         """
         Args:
-            mode: "sim" 使用仿真器, "hw" 使用真实 PCIe 硬件
+            mode: "sim" 纯 Python 仿真, "qemu"/"hw" 走 PCIe 通路
         """
         self.mode = mode
         self._runtime = None
@@ -94,39 +101,42 @@ class NPUDispatcher:
     @property
     def runtime(self):
         if self._runtime is None:
-            if self.mode == "sim":
-                from npu_sim_runtime import NPUSimRuntime
-                self._runtime = NPUSimRuntime()
-            else:
-                from npu_pcie_runtime import NPUHWRuntime
-                self._runtime = NPUHWRuntime()
+            # 三层共享同一个 Runtime 实例
+            from npu_runtime import NPURuntime
+            self._runtime = NPURuntime.instance(self.mode)
         return self._runtime
 
     def matmul(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        """Dispatch matmul 到 NPU"""
+        """
+        Dispatch matmul 到 NPU。
+
+        完整链路: host tensor → LPDDR → push buffer 命令 → RISC-V → CP
+                  → Compute Engine (VME) → semaphore → LPDDR → host
+        """
         logger.info(f"Dispatching matmul to NPU ({self.mode})")
-        # 1. 将 tensor 数据拷贝到 NPU 内存
-        npu_a = self.runtime.copy_to_npu(a)
-        npu_b = self.runtime.copy_to_npu(b)
-        # 2. 在 NPU 上执行
-        npu_c = self.runtime.execute_matmul(npu_a, npu_b)
-        # 3. 将结果拷贝回 Host
-        return self.runtime.copy_from_npu(npu_c)
+        result = self.runtime.gemm(a.detach().cpu().numpy(),
+                                   b.detach().cpu().numpy())
+        return torch.from_numpy(result)
 
     def rms_norm(self, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+        """
+        RMSNorm。
+
+        SoC 上由 RVV 引擎执行 (硬件: runtime.rvv_op 提交 kernel);
+        sim 模式还没有 RVV 功能模型, 这里用 host 参考实现填充。
+        """
         logger.info(f"Dispatching rms_norm to NPU ({self.mode})")
-        npu_x = self.runtime.copy_to_npu(x)
-        npu_weight = self.runtime.copy_to_npu(weight)
-        npu_out = self.runtime.execute_rms_norm(npu_x, npu_weight, eps)
-        return self.runtime.copy_from_npu(npu_out)
+        return npu_rms_norm_cpu(x, weight, eps)
 
     def flash_attn(self, q, k, v, scale):
+        """
+        Flash Attention。
+
+        SoC 上由 VME (zvt.macc) + RVV 归约执行;
+        sim 模式还没有对应功能模型, 这里用 host 参考实现填充。
+        """
         logger.info(f"Dispatching flash_attn to NPU ({self.mode})")
-        npu_q = self.runtime.copy_to_npu(q)
-        npu_k = self.runtime.copy_to_npu(k)
-        npu_v = self.runtime.copy_to_npu(v)
-        npu_out = self.runtime.execute_flash_attn(npu_q, npu_k, npu_v, scale)
-        return self.runtime.copy_from_npu(npu_out)
+        return npu_flash_attn_cpu(q, k, v, scale)
 
 
 # 全局 dispatcher 实例
@@ -155,10 +165,10 @@ def npu_flash_attn_npu(q, k, v, scale):
     return _get_dispatcher().flash_attn(q, k, v, scale)
 
 
-# 注册 NPU 后端
-torch.library.impl("npu::matmul", "npu", npu_matmul_npu)
-torch.library.impl("npu::rms_norm", "npu", npu_rms_norm_npu)
-torch.library.impl("npu::flash_attn", "npu", npu_flash_attn_npu)
+# 注册 NPU 后端 ("privateuseone" = privateuse1 的 DispatchKey)
+torch.library.impl("npu::matmul", "privateuseone", npu_matmul_npu)
+torch.library.impl("npu::rms_norm", "privateuseone", npu_rms_norm_npu)
+torch.library.impl("npu::flash_attn", "privateuseone", npu_flash_attn_npu)
 
 
 # ============================================================================
@@ -260,13 +270,16 @@ def test_op_registration():
     print("Test 3: Operator Registration")
     print("=" * 60)
 
-    # 列出已注册的 npu 算子
-    ops = torch.library.list_names("npu")
+    # 列出已注册的 npu 算子 (从 dispatcher 注册表里按 namespace 过滤)
+    names = torch._C._dispatch_get_all_op_names()
+    ops = sorted(n.split("::", 1)[1] for n in names if n.startswith("npu::"))
     print(f"Registered npu ops: {ops}")
 
     for op_name in ops:
         op = getattr(torch.ops.npu, op_name)
         print(f"  {op_name}: {op}")
+
+    assert {"matmul", "rms_norm", "flash_attn"} <= set(ops), f"missing ops: {ops}"
 
     print("PASSED ✓")
 

@@ -7,8 +7,8 @@ NPU 执行器
 import numpy as np
 import logging
 from typing import Optional
-from .pcie_device import PCIeDevice
-from .npu_memory import NPUMemoryManager
+from pcie_device import PCIeDevice
+from npu_memory import NPUMemoryManager
 
 logger = logging.getLogger("NPUExecutor")
 

@@ -80,7 +80,7 @@ ENGINE_COPY    = 0x02   # 片上 DMA
 ENGINE_MGMT    = 0x03   # MCU (管理)
 ENGENCE_VIDEO  = 0x04   # 视频引擎
 
-# 操作码 (NVIDIA 风格: 每条命令 8 bytes, 紧凑格式)
+# 操作码 (NVIDIA 风格: 每条命令 10 bytes = op + engine + 4×u16)
 OP_GEMM       = 0x01   # Compute: C = A × B
 OP_RVV_OP     = 0x02   # Compute: 向量运算
 OP_MEMCPY     = 0x03   # Copy: 内存拷贝
@@ -89,13 +89,20 @@ OP_FENCE      = 0x05   # 同步屏障
 OP_SEM_SIGNAL  = 0x06   # Semaphore: 信号量
 OP_SEM_WAIT    = 0x07   # Semaphore: 等待信号量
 
+# 参数块中的 dtype 编码 (对应 numpy dtype.str, 小端)
+_DTYPE_CODES = {
+    "<f4": 0, "<f2": 1, "<f8": 2,
+    "<i4": 3, "<i1": 4, "<u4": 5, "<u1": 6,
+}
+_DTYPE_BY_CODE = {v: k for k, v in _DTYPE_CODES.items()}
+
 
 class NPUCommand:
     """
-    NVIDIA 风格命令 (8 bytes, Push Buffer 中的线性命令流)。
+    NVIDIA 风格命令 (10 bytes, Push Buffer 中的线性命令流)。
 
     ┌──────────────────────────────────────────────────────────┐
-    │  8-byte 命令格式 (NVIDIA 风格紧凑格式)                    │
+    │  10-byte 命令格式 (NVIDIA 风格紧凑格式)                   │
     │  ┌────────────────────────────────────────────────────┐  │
     │  │  op:       u8  (操作码)                           │  │
     │  │  engine:   u8  (Compute/Copy/Mgmt)                │  │
@@ -106,11 +113,13 @@ class NPUCommand:
     │  └────────────────────────────────────────────────────┘  │
     │                                                          │
     │  地址编码: 32-bit 地址 = param1:param0 (高:低)          │
-    │  维度编码: M/N/K 直接用 param0/param1/param2             │
+    │  命令参数: param0:param1 = 参数块地址 (LPDDR data 区)    │
+    │            param2:param3 = semaphore 地址                │
+    │  参数块: u32 数组, 格式由各引擎定义 (见 _exec_command)    │
     └──────────────────────────────────────────────────────────┘
     """
 
-    SIZE = 8
+    SIZE = 10  # op(1) + engine(1) + param0..3(2×4)
 
     def __init__(self, op: int = OP_GEMM, engine: int = ENGINE_COMPUTE):
         self.op = op
@@ -121,7 +130,7 @@ class NPUCommand:
         self.param3 = 0  # u16
 
     def pack(self) -> bytes:
-        """打包为 8-byte 命令"""
+        """打包为 10-byte 命令"""
         return struct.pack("<BBHHHH",
                            self.op, self.engine,
                            self.param0, self.param1,
@@ -240,6 +249,13 @@ class NPURuntime:
 
         self._data_ptr = self.data_base
 
+        # RISC-V 前端取指针 (sim 模式: runtime 内部的仿真前端维护)
+        self.get_ptr = self.push_buffer_base
+
+        # semaphore 分配游标 + 地址 -> 句柄映射 (引擎完成时更新 value)
+        self._sem_slot = 0
+        self._semaphores: Dict[int, Semaphore] = {}
+
         # 仿真内存
         self._sim_memory = bytearray(self.lpddr_size)
 
@@ -293,6 +309,9 @@ class NPURuntime:
         # 2. 写 doorbell → 通知 RISC-V 前端 (NVIDIA: MMIO write advances put pointer)
         if self.mode in ("qemu", "hw"):
             self._pcie.write_bar0(0x10, self.put_ptr)  # DOORBELL: put_ptr
+        else:
+            # sim: 仿真的 RISC-V 前端 + CP 立即取命令并执行
+            self._sim_consume()
 
         logger.debug(f"Pushed command: {cmd}, put_ptr=0x{self.put_ptr:X}")
 
@@ -308,9 +327,15 @@ class NPURuntime:
 
     def alloc_semaphore(self) -> Semaphore:
         """分配 semaphore (NVIDIA: 每个任务一个 semaphore)"""
-        addr = self.semaphore_base + \
-            (self._data_ptr - self.data_base) % self.semaphore_size
+        max_slots = max(1, self.semaphore_size // 4)
+        addr = self.semaphore_base + (self._sem_slot % max_slots) * 4
+        self._sem_slot += 1
+
+        # LPDDR 中的初值 = 0
+        self._write_lpddr(addr, struct.pack("<I", 0))
+
         sem = Semaphore(addr, 0)
+        self._semaphores[addr] = sem
         return sem
 
     def wait_semaphore(self, sem: Semaphore, timeout_ms: int = 10000) -> bool:
@@ -350,38 +375,39 @@ class NPURuntime:
 
         流程:
         1. DMA: A, B → LPDDR data
-        2. 写 OP_GEMM 命令到 push buffer
-        3. doorbell → RISC-V 取命令 → CP dispatch → Compute Engine
-        4. 引擎完成 → 写 semaphore
-        5. Host 轮询 semaphore → 完成
+        2. 参数块 [A, B, C 地址, M, N, K, dtype] 写入 LPDDR data
+        3. 写 OP_GEMM 命令到 push buffer (参数块地址 + semaphore 地址)
+        4. doorbell → RISC-V 取命令 → CP dispatch → Compute Engine
+        5. 引擎完成 → 写 semaphore → Host 轮询到
+        6. DMA: C → Host
         """
+        a = np.asarray(a)
+        b = np.asarray(b)
         m, k = a.shape
         k2, n = b.shape
-        assert k == k2
+        assert k == k2, f"GEMM 维度不匹配: A{K}={k} vs B{K}={k2}"
 
         # 1. DMA: A, B → LPDDR
         a_addr = self._copy_to_lpddr(a)
         b_addr = self._copy_to_lpddr(b)
         c_addr = self._alloc_data(m * n * a.itemsize)
 
-        # 2. 分配 semaphore
+        # 2. 参数块 (引擎从 LPDDR 读, 10-byte 命令只带地址)
+        pb_addr = self._write_param_block([
+            a_addr, b_addr, c_addr, m, n, k,
+            _DTYPE_CODES.get(a.dtype.str, 0),
+        ])
+
+        # 3. 命令: param0:param1 = 参数块, param2:param3 = semaphore
         sem = self.alloc_semaphore()
-
-        # 3. 写命令 (NVIDIA: 紧凑 8-byte 命令)
         cmd = NPUCommand(op=OP_GEMM, engine=ENGINE_COMPUTE)
-        cmd.set_addr(0, a_addr)   # param0 = A 地址
-        cmd.set_addr(1, b_addr)   # param1 = B 地址
-        # param2/param3: C 地址 (用 param2:param3 编码)
-        cmd.param2 = c_addr & 0xFFFF
-        cmd.param3 = (c_addr >> 16) & 0xFFFF
-        # M/N/K 用 param0/param1/param2 的低字节 (简化)
-        cmd.param0 = m & 0xFFFF
-        cmd.param1 = n & 0xFFFF
-
+        cmd.set_addr(0, pb_addr)
+        cmd.set_addr(1, sem.addr)
         self.push_command(cmd)
 
-        # 4. 等待 semaphore (NVIDIA: Host 轮询 semaphore)
-        self.wait_semaphore(sem)
+        # 4. 等待 semaphore (NVIDIA: Host 轮询 semaphore 内存)
+        if not self.wait_semaphore(sem):
+            raise RuntimeError("GEMM 超时: semaphore 未被引擎触发")
 
         # 5. DMA: C → Host
         return self._copy_from_lpddr(c_addr, (m, n), a.dtype)
@@ -392,15 +418,16 @@ class NPURuntime:
 
         OP_MEMCPY 命令 → RISC-V → CP → Copy Engine (DMA)
         """
+        pb_addr = self._write_param_block([src_addr, dst_addr, length])
+
         cmd = NPUCommand(op=OP_MEMCPY, engine=ENGINE_COPY)
-        cmd.set_addr(0, src_addr)
-        cmd.set_addr(1, dst_addr)
-        cmd.param2 = length & 0xFFFF
-        cmd.param3 = (length >> 16) & 0xFFFF
+        cmd.set_addr(0, pb_addr)
 
         sem = self.alloc_semaphore()
+        cmd.set_addr(1, sem.addr)
         self.push_command(cmd)
-        self.wait_semaphore(sem)
+        if not self.wait_semaphore(sem):
+            raise RuntimeError("MEMCPY 超时: semaphore 未被引擎触发")
         return sem.addr
 
     def mcu_task(self, entry_addr: int, param: int = 0) -> int:
@@ -409,32 +436,43 @@ class NPURuntime:
 
         OP_MCU_TASK 命令 → RISC-V → CP → Management Engine (MCU)
         """
+        pb_addr = self._write_param_block([entry_addr, param])
+
         cmd = NPUCommand(op=OP_MCU_TASK, engine=ENGINE_MGMT)
-        cmd.set_addr(0, entry_addr)
-        cmd.param2 = param & 0xFFFF
+        cmd.set_addr(0, pb_addr)
 
         sem = self.alloc_semaphore()
+        cmd.set_addr(1, sem.addr)
         self.push_command(cmd)
-        self.wait_semaphore(sem)
+        if not self.wait_semaphore(sem):
+            raise RuntimeError("MCU 任务超时: semaphore 未被引擎触发")
         return sem.addr
 
     def rvv_op(self, kernel_addr: int, input_ptrs: List[int],
                 output_ptrs: List[int]) -> int:
         """RVV 向量运算 (NVIDIA: Compute Engine)"""
+        pb_addr = self._write_param_block([
+            kernel_addr,
+            len(input_ptrs), input_ptrs[0] if input_ptrs else 0,
+            len(output_ptrs), output_ptrs[0] if output_ptrs else 0,
+        ])
+
         cmd = NPUCommand(op=OP_RVV_OP, engine=ENGINE_COMPUTE)
-        cmd.set_addr(0, kernel_addr)
-        cmd.param2 = input_ptrs[0] & 0xFFFF if input_ptrs else 0
-        cmd.param3 = (input_ptrs[0] >> 16) if input_ptrs else 0
+        cmd.set_addr(0, pb_addr)
 
         sem = self.alloc_semaphore()
+        cmd.set_addr(1, sem.addr)
         self.push_command(cmd)
-        self.wait_semaphore(sem)
+        if not self.wait_semaphore(sem):
+            raise RuntimeError("RVV 运算超时: semaphore 未被引擎触发")
         return sem.addr
 
     def fence(self):
         """同步屏障 (NVIDIA: fence command)"""
         cmd = NPUCommand(op=OP_FENCE, engine=ENGINE_COMPUTE)
         self.push_command(cmd)
+        if self.mode == "sim":
+            self._sim_consume()
 
     def submit_work(self, cmds: List[NPUCommand],
                      sem: Semaphore = None) -> int:
@@ -451,8 +489,93 @@ class NPURuntime:
         return len(cmds)
 
     # ================================================================
-    # 数据搬运 (Host ↔ LPDDR)
+    # 参数块 & sim 仿真前端 (RISC-V 取命令 → CP dispatch → 引擎执行)
     # ================================================================
+
+    def _write_param_block(self, values) -> int:
+        """参数块写入 LPDDR data 区, 返回地址"""
+        data = struct.pack("<%dI" % len(values), *values)
+        addr = self._alloc_data(len(data))
+        self._write_lpddr(addr, data)
+        return addr
+
+    def _read_param_block(self, addr: int, count: int):
+        """从 LPDDR 读参数块"""
+        raw = self._read_lpddr(addr, count * 4)
+        return struct.unpack("<%dI" % count, raw)
+
+    def _sim_consume(self):
+        """仿真前端: 取 push buffer 中 [get_ptr, put_ptr) 的命令并执行"""
+        while self.get_ptr + NPUCommand.SIZE <= self.put_ptr:
+            raw = self._read_lpddr(self.get_ptr, NPUCommand.SIZE)
+            cmd = NPUCommand.unpack(raw)
+            self.get_ptr += NPUCommand.SIZE
+            self._exec_command(cmd)
+
+    def _exec_command(self, cmd: "NPUCommand"):
+        """仿真引擎: 执行一条命令 (仅 sim 模式), 完成后写 semaphore"""
+        pb_addr = cmd.get_addr(0)
+        sem_addr = cmd.get_addr(1)
+
+        if cmd.op in (OP_GEMM, OP_MEMCPY, OP_MCU_TASK, OP_RVV_OP) and \
+                not (self.data_base <= pb_addr < self.lpddr_size):
+            raise RuntimeError(f"非法参数块地址: 0x{pb_addr:X}")
+
+        if cmd.op == OP_GEMM:
+            a, b, c, m, n, k, dt = self._read_param_block(pb_addr, 7)
+            dtype = np.dtype(_DTYPE_BY_CODE.get(dt, "<f4"))
+            if a + m * k * dtype.itemsize > self.lpddr_size or \
+                    b + k * n * dtype.itemsize > self.lpddr_size or \
+                    c + m * n * dtype.itemsize > self.lpddr_size:
+                raise RuntimeError(
+                    f"GEMM 缓冲区越界: A@0x{a:X} B@0x{b:X} C@0x{c:X} "
+                    f"[{m},{k}]x[{k},{n}] dtype={dtype}")
+            ma = np.ndarray((m, k), dtype=dtype, buffer=self._sim_memory, offset=a)
+            mb = np.ndarray((k, n), dtype=dtype, buffer=self._sim_memory, offset=b)
+            mc = np.ndarray((m, n), dtype=dtype, buffer=self._sim_memory, offset=c)
+            np.matmul(ma, mb, out=mc)
+        elif cmd.op == OP_MEMCPY:
+            src, dst, length = self._read_param_block(pb_addr, 3)
+            self._sim_memory[dst:dst + length] = \
+                self._sim_memory[src:src + length]
+        else:
+            # OP_MCU_TASK / OP_RVV_OP / OP_FENCE: sim 模式无副作用
+            pass
+
+        if sem_addr:
+            self._signal_sem(sem_addr)
+
+    def _signal_sem(self, addr: int):
+        """引擎完成: semaphore 值 +1 (LPDDR 与 Host 句柄同步)"""
+        value = struct.unpack("<I", self._read_lpddr(addr, 4))[0] + 1
+        self._write_lpddr(addr, struct.pack("<I", value))
+        sem = self._semaphores.get(addr)
+        if sem is not None:
+            sem.value = value
+
+    # ================================================================
+    # 数据搬运 (Host ↔ LPDDR) — 三层框架共用的公开接口
+    # ================================================================
+
+    def alloc_lpddr(self, size: int) -> int:
+        """在 LPDDR data 区分配空间, 返回地址"""
+        return self._alloc_data(size)
+
+    def copy_tensor_to_npu(self, data) -> int:
+        """Host → LPDDR: 返回数据在 LPDDR 中的地址"""
+        return self._copy_to_lpddr(data)
+
+    def copy_tensor_from_npu(self, addr: int, shape, dtype):
+        """LPDDR → Host: 读回 addr 处 shape/dtype 指定的数组"""
+        return self._copy_from_lpddr(addr, shape, dtype)
+
+    def load_kernel(self, elf: bytes) -> int:
+        """加载 kernel 二进制到 LPDDR 指令区, 返回入口地址"""
+        blob = bytes(elf)
+        addr = self._alloc_data(len(blob))
+        self._write_lpddr(addr, blob)
+        logger.debug(f"Kernel loaded @ 0x{addr:X} ({len(blob)}B)")
+        return addr
 
     def _copy_to_lpddr(self, data) -> int:
         addr = self._alloc_data(
@@ -462,12 +585,12 @@ class NPURuntime:
         return addr
 
     def _copy_from_lpddr(self, addr: int, shape, dtype):
-        if np is not None:
-            size = int(np.prod(shape)) * np.dtype(dtype).itemsize
-            result = np.empty(shape, dtype=dtype)
-            self._read_lpddr(addr, result)
-            return result
-        return None
+        if np is None:
+            return None
+        dtype = np.dtype(dtype)
+        size = int(np.prod(shape)) * dtype.itemsize
+        raw = self._read_lpddr(addr, size)
+        return np.frombuffer(raw, dtype=dtype).reshape(shape).copy()
 
     def _alloc_data(self, size: int) -> int:
         addr = self._data_ptr
@@ -521,8 +644,9 @@ class NPURuntime:
         print(f"  Device: {self.get_device_name()} (mode={self.mode})")
         print(f"  LPDDR: {self.lpddr_size / 1024 / 1024:.0f} MB")
         print(f"  Push Buffer: {self.push_buffer_size}B, "
-             f"put_ptr=0x{self.put_ptr:X}")
-        print(f"  Semaphore: {self.semaphore_size}B")
+             f"get_ptr=0x{self.get_ptr:X}, put_ptr=0x{self.put_ptr:X}")
+        print(f"  Semaphore: {self.semaphore_size}B "
+             f"({self._sem_slot} 个已分配)")
         print(f"  Data: {self._data_ptr - self.data_base}/"
              f"{self.data_size} B used")
 

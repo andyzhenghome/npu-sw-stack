@@ -11,6 +11,16 @@ import triton.language as tl
 import math
 
 
+def _has_triton_driver() -> bool:
+    """Triton kernel 需要真实的 GPU 驱动; 纯 CPU 机器上返回 False"""
+    try:
+        from triton.runtime import driver
+        driver.active.get_current_device()
+        return True
+    except Exception:  # noqa: BLE001 (无驱动时 triton 抛 RuntimeError)
+        return False
+
+
 # ============================================================================
 # Flash Attention Kernel (在线 softmax, 避免 materialize N×N attention matrix)
 # ============================================================================
@@ -178,9 +188,15 @@ def test_flash_attention():
     print("=" * 60)
 
     try:
-        import triton
+        import triton  # noqa: F401
     except ImportError:
         print("SKIP: Triton not installed")
+        print("\nFlash Attention NPU mapping:")
+        print(FLASH_ATTN_NPU_MAPPING)
+        return
+
+    if not _has_triton_driver():
+        print("SKIP: 没有可用的 Triton 驱动 (kernel 需要 NVIDIA/AMD GPU)")
         print("\nFlash Attention NPU mapping:")
         print(FLASH_ATTN_NPU_MAPPING)
         return

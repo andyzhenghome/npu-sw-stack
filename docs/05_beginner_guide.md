@@ -86,7 +86,7 @@ PyTorch 内置了几百个算子（`torch.matmul`、`torch.softmax`...），每�
 
 ```python
 # 注册自定义后端
-torch._C._register_private_use1_backend("npu")
+torch.utils.rename_privateuse1_backend("npu")
 
 # 注册算子在 privateuseone 设备上的实现
 torch.library.impl("npu::matmul", "privateuseone", my_matmul_fn)
@@ -188,27 +188,29 @@ PyTorch 的 matmul 实现：         vLLM 的 Worker：              Triton 的 
 
 ```python
 class NPURuntime:
-    # 内存管理
-    def alloc_itcm(self, size): ...   # 指令内存（放代码）
-    def alloc_dtcm(self, size): ...   # 数据内存（放激活值）
-    def alloc_ddr(self, size): ...    # DDR（放权重）
+    # 内存 / 数据搬运（Host ↔ LPDDR）
+    def alloc_lpddr(self, size): ...                    # LPDDR 数据区分配
+    def copy_tensor_to_npu(self, data): ...             # Host → LPDDR
+    def copy_tensor_from_npu(self, addr, shape, dtype): ...  # LPDDR → Host
 
-    # 数据搬运
-    def copy_h2d(self, data, addr): ...  # Host → Device
-    def copy_d2h(self, addr, shape): ... # Device → Host
+    # kernel 加载（Triton backend 用）
+    def load_kernel(self, elf): ...                     # 二进制 → LPDDR
 
-    # 执行
-    def load_kernel(self, elf): ...        # 加载 kernel 代码
-    def launch_kernel(self, addr, params): ...  # 启动执行
-    def sync(self): ...                    # 等待完成
+    # 算子（push buffer 命令流 + semaphore 完成通知）
+    def gemm(self, a, b): ...                           # Compute Engine
+    def memcpy(self, src, dst, length): ...              # Copy Engine
+    def mcu_task(self, entry, param): ...                # Management Engine
+    def rvv_op(self, kernel, in_ptrs, out_ptrs): ...     # RVV 向量运算
+    def push_command(self, cmd): ...                     # 提交 + doorbell
+    def wait_semaphore(self, sem): ...                   # 等引擎完成
 ```
 
 **三层都调同一组接口**，只是调用场景不同：
 
 ```
-PyTorch 调:  copy_h2d → launch_kernel → sync → copy_d2h   （算子执行）
-vLLM 调:    alloc_ddr → copy_h2d（权重加载）                （模型加载）
-Triton 调:  load_kernel（编译后加载）                        （kernel 加载）
+PyTorch 调:  copy_tensor_to_npu → gemm → copy_tensor_from_npu   （算子执行）
+vLLM 调:    copy_tensor_to_npu（权重加载）+ 查 get_total_memory（KV cache 规划）
+Triton 调:  codegen → load_kernel（编译后的 kernel 加载）
 ```
 
 ### 3.3 单例模式保证共享
@@ -257,17 +259,14 @@ model(input_ids)
   └→ embedding: token → vector
       └→ Layer 0:
           ├→ RMSNorm          → torch.ops.npu.rms_norm
-          │   └→ Runtime.copy_h2d()    ← 共享 Runtime
-          │   └→ Runtime.launch_kernel()
-          │   └→ Runtime.sync()
+          │   └→ Runtime (共享) ← 三层同一个实例
+          │   └→ SoC 上由 RVV 引擎执行
           ├→ QKV Projection   → torch.ops.npu.matmul
-          │   └→ Runtime.copy_h2d()
-          │   └→ Runtime.launch_kernel()
-          │   └→ Runtime.sync()
+          │   └→ Runtime.copy_tensor_to_npu()  → LPDDR
+          │   └→ Runtime.gemm()  → push buffer + semaphore
           ├→ Flash Attention  → torch.ops.npu.flash_attn
-          │   └→ Runtime.copy_h2d()
-          │   └→ Runtime.launch_kernel()
-          │   └→ Runtime.sync()
+          │   └→ Runtime.copy_tensor_to_npu()
+          │   └→ Runtime.gemm()（Q×Kᵀ、softmax、×V）
           └→ Residual Add
 ```
 
@@ -284,13 +283,14 @@ torch.ops.npu.matmul 被调用
 **Step 4: NPU 执行**
 
 ```
-Runtime.launch_kernel()
-  └→ PCIe DMA: Host 内存 → NPU DTCM（数据搬运）
-  └→ 写 CSR: PC_START = kernel 入口地址
-  └→ 释放 reset，NPU Core 开始执行
-      └→ RVV 向量指令 + VME 矩阵指令
-  └→ 轮询 STATUS 寄存器: HALTED=1 → 完成
-  └→ PCIe DMA: NPU DTCM → Host 内存（结果回传）
+Runtime.gemm()
+  └→ PCIe DMA: Host 内存 → LPDDR 数据区
+  └→ 写参数块: A/B/C 地址 + M/N/K + dtype
+  └→ OP_GEMM 命令写入 push buffer, 写 doorbell (BAR0[0x10] = put_ptr)
+  └→ RISC-V 前端取命令 → CP dispatch → Compute Engine (VME)
+      └→ RVV 向量指令 + zvt.macc 矩阵指令
+  └→ 引擎完成写 semaphore → Host 轮询到
+  └→ PCIe DMA: LPDDR → Host 内存（结果回传）
 ```
 
 **Step 5: vLLM 输出**
@@ -308,16 +308,14 @@ logits → argmax → next_token
 
 ```
 sim 模式:
-  Runtime.copy_h2d() → 直接写内存字典
-  Runtime.launch_kernel() → 同步执行
-  Runtime.sync() → 直接返回
-  对接: npu_v2_sim_pybind (Verilator 仿真器)
+  Runtime.copy_tensor_to_npu() → 直接写 LPDDR 仿真区 (bytearray)
+  Runtime.gemm() → 仿真前端在同一进程内取命令执行 (numpy 计算) 并写 semaphore
+  对接: 无外部依赖 (纯 Python)
 
-hw 模式:
-  Runtime.copy_h2d() → 编程 DMA 描述符 + doorbell
-  Runtime.launch_kernel() → 写 CSR 寄存器
-  Runtime.sync() → 轮询 STATUS 寄存器
-  对接: PCIe BAR (mmap 真实硬件)
+qemu / hw 模式:
+  Runtime.copy_tensor_to_npu() → 编程 DMA 描述符 + doorbell (PCIe BAR)
+  Runtime.gemm() → 命令写 push buffer + doorbell, 由 SoC 上的 RISC-V 固件执行
+  对接: PCIe BAR (mmap 真实硬件) / ivshmem (QEMU)
 ```
 
 **同一个 Runtime 类，通过 `mode` 参数切换**。sim 模式验证逻辑，hw 模式上真实硬件时只改一行：

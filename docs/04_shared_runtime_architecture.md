@@ -56,13 +56,13 @@
 ```
 PyTorch 自定义后端机制 (privateuse1):
 
-  torch._C._register_private_use1_backend("npu")
+  torch.utils.rename_privateuse1_backend("npu")
       │
       ├── 设备字符串: "privateuseone"
       ├── tensor.to("privateuseone") 可用
       │
       └── 算子 dispatch:
-          torch.library.define("npu::matmul", "Tensor(Tensor, Tensor) -> Tensor")
+          torch.library.define("npu::matmul", "(Tensor a, Tensor b) -> Tensor")
           torch.library.impl("npu::matmul", "privateuseone", matmul_fn)
               │
               └── matmul_fn() → NPURuntime (共享)
@@ -78,16 +78,13 @@ PyTorch 自定义后端机制 (privateuse1):
 
 ```python
 # 核心注册代码
-torch._C._register_private_use1_backend("npu")
+torch.utils.rename_privateuse1_backend("npu")
 torch.library.impl("npu::matmul", "privateuseone", matmul_pu1)
 
 # matmul_pu1 内部调用共享 Runtime
 def matmul_pu1(a, b):
-    npu_a = runtime.copy_tensor_to_npu(a.numpy())
-    npu_b = runtime.copy_tensor_to_npu(b.numpy())
-    runtime.push_command(cmd)
-    runtime.wait_semaphore(sem)
-    return runtime.copy_tensor_from_npu(...)
+    # gemm(): DMA 入 LPDDR → push buffer 命令 → 引擎 → semaphore → 读回
+    return torch.from_numpy(runtime.gemm(a.numpy(), b.numpy()))
 ```
 
 ### 2. vLLM: Platform Plugin
@@ -207,16 +204,16 @@ backend.runtime.load_kernel(elf)  # 同一个实例
 
 | 方法 | 说明 | 调用者 |
 |------|------|--------|
-| `alloc_itcm(size)` | 分配指令内存 | Triton (加载 kernel) |
-| `alloc_dtcm(size)` | 分配数据内存 | 三层都用 |
-| `alloc_ddr(size)` | 分配 DDR (权重) | vLLM/PyTorch |
-| `copy_h2d(data, addr)` | Host → Device | 三层都用 |
-| `copy_d2h(addr, shape)` | Device → Host | 三层都用 |
-| `load_kernel(elf)` | 加载 kernel | Triton |
-| `push_command(cmd)` | 命令提交 | 三层都用 |
+| `alloc_lpddr(size)` | 在 LPDDR 数据区分配 | 三层都用 |
+| `copy_tensor_to_npu(data)` | Host → LPDDR | 三层都用 |
+| `copy_tensor_from_npu(addr, shape, dtype)` | LPDDR → Host | 三层都用 |
+| `load_kernel(elf)` | 加载 kernel 二进制, 返回入口地址 | Triton |
+| `gemm(a, b)` | GEMM (命令流 → Compute Engine) | PyTorch/Triton |
+| `memcpy(src, dst, len)` | 拷贝 (命令流 → Copy Engine) | 三层都用 |
+| `push_command(cmd)` | 命令提交 (push buffer + doorbell) | 三层都用 |
 | `wait_semaphore(sem)` | 等待完成 | 三层都用 |
 | `get_device_name()` | 设备名 | vLLM |
-| `get_total_memory()` | 总内存 | vLLM |
+| `get_total_memory()` / `get_free_memory()` | 内存查询 | vLLM |
 
 ---
 
@@ -231,10 +228,10 @@ backend.runtime.load_kernel(elf)  # 同一个实例
 
 2. PyTorch 模型前向
    └→ npu::matmul (privateuseone dispatch)
-       └→ NPURuntime.copy_h2d()     ← 共享 Runtime
+       └→ NPURuntime.copy_tensor_to_npu()   ← 共享 Runtime
        └→ NPURuntime.push_command(cmd)
        └→ NPURuntime.wait_semaphore(sem)
-       └→ NPURuntime.copy_d2h()
+       └→ NPURuntime.copy_tensor_from_npu()
 
 3. Triton 编译 (首次)
    └→ Triton Backend: NPUTritonBackend
@@ -264,7 +261,7 @@ Phase 2: Triton Backend
 └── 验证: Triton kernel 在 NPU 上运行
 
 Phase 3: PyTorch privateuse1
-├── torch._C._register_private_use1_backend("npu")
+├── torch.utils.rename_privateuse1_backend("npu")
 ├── torch.library.impl(..., "privateuseone", fn)
 ├── fn 调用共享 Runtime
 └── 验证: tensor.to("privateuseone") + 算子 dispatch

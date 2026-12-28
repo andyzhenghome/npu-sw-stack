@@ -134,7 +134,7 @@ Host (x86)                              SoC (RISC-V 前端 + CP)
 **NPU 集成点**:
 ```python
 # 注册自定义算子
-torch.library.define("npu::matmul", "Tensor(Tensor, Tensor) -> Tensor")
+torch.library.define("npu::matmul", "(Tensor a, Tensor b) -> Tensor")
 
 # 注册算子实现 (fallback 到 CPU)
 torch.library.impl("npu::matmul", "CPU", lambda A, B: ...)
@@ -183,7 +183,7 @@ class NPUTritonBackend(TritonBackend):
 - `NPURuntime`: 构建 push buffer, DMA 写入 LPDDR, doorbell 通知, semaphore 等待
 - `PCIeDevice`: PCIe BAR 映射 (doorbell 寄存器, DMA 引擎)
 - `Semaphore`: 引擎完成通知 (LPDDR 中的信号量)
-- `NPUCommand`: 8-byte 紧凑命令 (push buffer 中的命令流)
+- `NPUCommand`: 10-byte 紧凑命令 (push buffer 中的命令流)
 
 **LPDDR 布局**:
 | 区域 | 起始地址 | 大小 | 用途 |

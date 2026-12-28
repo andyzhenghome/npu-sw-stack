@@ -82,10 +82,10 @@
 
 ---
 
-## 三、命令格式 (NVIDIA 紧凑 8-byte)
+## 三、命令格式 (NVIDIA 紧凑 10-byte)
 
 ```
-Push Buffer 中的命令 (8 bytes each):
+Push Buffer 中的命令 (10 bytes each):
 ┌──────────────────────────────────────────────────────────┐
 │  op:       u8  (操作码: GEMM/RVV/MEMCPY/MCU_TASK/FENCE)  │
 │  engine:   u8  (Compute/Copy/Mgmt)                      │
@@ -96,7 +96,10 @@ Push Buffer 中的命令 (8 bytes each):
 └──────────────────────────────────────────────────────────┘
 
 地址编码: 32-bit = param1:param0 (高:低)
-维度编码: M/N/K 直接用 param0/param1/param2
+命令参数: param0:param1 = 参数块地址, param2:param3 = semaphore 地址
+参数块 (u32 数组, 在 LPDDR data 区, 由引擎定义):
+  GEMM   : [A 地址, B 地址, C 地址, M, N, K, dtype 编码]
+  MEMCPY : [src, dst, length]
 ```
 
 ---
@@ -128,7 +131,7 @@ SoC 侧:
 
 | 之前 (CommandPacket) | 现在 (NVIDIA Push Buffer) |
 |---|---|
-| 离散 64-byte 命令包 | 线性 8-byte 命令流 |
+| 离散 64-byte 命令包 | 线性 10-byte 命令流 |
 | PENDING→QUEUED→DONE 状态机 | 无状态机, semaphore 通知 |
 | doorbell 写 packet_id | doorbell 写 put_ptr |
 | Host 轮询命令包 status | Host 轮询 semaphore |
@@ -174,6 +177,13 @@ runtime.rvv_op(kernel_addr, inputs, outputs)
 
 # Fence: 同步屏障 (不等待 semaphore)
 runtime.fence()
+
+# Host ↔ LPDDR 数据搬运 (三层共用)
+addr = runtime.copy_tensor_to_npu(A)          # Host → LPDDR
+A2 = runtime.copy_tensor_from_npu(addr, A.shape, A.dtype)   # LPDDR → Host
+
+# kernel 加载 (Triton backend)
+entry = runtime.load_kernel(elf)
 
 # 批量提交: 连续写 push buffer, 一次 doorbell
 runtime.submit_work(cmds, sem)
