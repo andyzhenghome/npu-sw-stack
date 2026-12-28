@@ -1,0 +1,12 @@
+# =============================================================================
+# 可选依赖: vLLM 集成 (examples/04_*, examples/06/vllm_platform.py)
+# =============================================================================
+#
+# 所有测试都不需要 vLLM —— 源码里只有 vllm_platform.py 中一处可选的
+# `import vllm.platforms` (try/except 包着)。
+#
+# 注意: vLLM 会把 torch 版本钉死并覆盖 requirements.txt 的结果
+#   (例如 vllm 0.36.0 → torch==2.14.0, 104 个依赖, 单个 wheel 217MB),
+#   所以默认不装。真正接 vLLM 时:
+#       bash scripts/setup_env.sh --with-vllm
+vllm

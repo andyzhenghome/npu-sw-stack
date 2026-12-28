@@ -1,0 +1,53 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: py${{ matrix.python }} @ ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            python: "3.10"
+          - os: ubuntu-24.04
+            python: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: 安装锁定版本依赖
+        run: bash scripts/setup_env.sh --no-venv --no-system
+
+      - name: 体检
+        run: bash scripts/doctor.sh
+
+      - name: 全部测试
+        run: bash scripts/run_all_tests.sh
+
+  test-latest-python:
+    name: py3.13 (unpinned wheels)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: 安装最新轮子
+        run: bash scripts/setup_env.sh --unpinned --no-venv --no-system
+
+      - name: 全部测试
+        run: bash scripts/run_all_tests.sh

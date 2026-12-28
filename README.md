@@ -68,26 +68,45 @@ npu-sw-stack/
 
 | 框架 | 插件机制 | 注册 API | 设备字符串 |
 |------|---------|---------|-----------|
-| **PyTorch** | privateuse1 | `torch._C._register_private_use1_backend()` | `privateuseone` |
+| **PyTorch** | privateuse1 | `torch.utils.rename_privateuse1_backend()` | `privateuseone` |
 | **vLLM** | platform plugin | `vllm.platforms.current_platform = ...` | `npu` |
 | **Triton** | hardware backend | `triton.backends.register()` | `npu` |
 
 ## 快速开始
 
+> **环境要求: Python 3.10 / 3.11 / 3.12**
+>
+> `requirements.txt` 锁定的 `torch==2.4.0` / `triton==3.0.0` / `numpy==1.26.0`
+> 没有 cp313+ 轮子。在 3.13 及更新的解释器上用 `--unpinned`
+> (装最新轮子, 版本不再锁定), 或换 3.12:
+> `PYTHON=python3.12 bash scripts/setup_env.sh`。
+
 ```bash
-# 1. 安装环境
+# 1. 安装环境 (检查 Python 版本 → 建 venv ~/npu-env → 按锁定版本安装 → 体检)
 bash scripts/setup_env.sh
+source ~/npu-env/bin/activate
 
-# 2. 验证三层共享同一 Runtime
-cd examples/06_shared_runtime
-python triton_backend.py    # 验证 runtime 单例
+#    国内网络建议指定镜像:
+#    PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple bash scripts/setup_env.sh
+#    可选: 需要真正接 vLLM 时再加 --with-vllm (它会覆盖 torch 版本)
 
-# 3. 学习各层
-cd ../01_pytorch_custom_op && python custom_add_op.py
-cd ../02_triton_kernel     && python matmul_kernel.py
-cd ../03_pcie_backend      && python -c "from pcie_device import PCIeDevice; print('OK')"
-cd ../05_deepseek_e2e      && python run_inference.py
+# 2. 体检 (版本 / 依赖 / Triton 驱动 / Runtime 冒烟)
+bash scripts/doctor.sh
+
+# 3. 一键跑全部测试
+bash scripts/run_all_tests.sh
+
+# 4. 逐层学习
+cd examples/06_shared_runtime && python triton_backend.py   # 验证三层共享 runtime
+cd ../01_pytorch_custom_op    && python custom_add_op.py
+cd ../02_triton_kernel        && python matmul_kernel.py    # 无 GPU 时 kernel 用例 SKIP
+cd ../03_pcie_backend         && python -c "from pcie_device import PCIeDevice; print('OK')"
+cd ../05_deepseek_e2e         && python run_inference.py
 ```
+
+> 没有 GPU 的机器可以完整跑完所有用例: Triton 的 GEMM/Attention kernel
+> 会打印 `SKIP` 并按通过处理 (RISC-V codegen 部分照常验证),
+> `scripts/doctor.sh` 会提前告诉你属于哪种情况。
 
 ## 关键概念
 

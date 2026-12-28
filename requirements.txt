@@ -1,4 +1,21 @@
-# requirements.txt — 锁定版本, 保证团队一致
+# =============================================================================
+# NPU Software Stack — 依赖锁定 (唯一真相: setup_env.sh 与 CI 都用它)
+# =============================================================================
+#
+# 支持的解释器: Python 3.10 / 3.11 / 3.12
+#   下面这几版没有 cp313+ 轮子, 在新版 Python 上请用:
+#       bash scripts/setup_env.sh --unpinned      (装最新轮子, 版本不再锁定)
+#
+# 安装 (推荐: 建 venv + 版本检查 + 体检):
+#       bash scripts/setup_env.sh
+#   手动:
+#       python3.12 -m venv ~/npu-env && source ~/npu-env/bin/activate
+#       pip install -r requirements.txt
+#
+# torch 用 CPU 轮子 (2.4.0+cpu), 避免顺带拉 nvidia-* 几 GB 的 CUDA 依赖。
+# vLLM 是可选的, 见 requirements-vllm.txt (它会覆盖这里的 torch 版本)。
+--extra-index-url https://download.pytorch.org/whl/cpu
+
 torch==2.4.0
 triton==3.0.0
 numpy==1.26.0
